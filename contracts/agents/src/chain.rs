@@ -140,6 +140,9 @@ fn says_cannot(message: &str) -> bool {
         "range too large",
         "ranges over",
         "range is over",
+        // A public Base endpoint, 2026-11-28: "eth_getLogs is limited to a 200 range"
+        // (code -32614). Unmatched, it was a refusal and the ladder desk exited.
+        "is limited to a",
         "maximum allowed is",
         "are not supported",
         "is not supported",

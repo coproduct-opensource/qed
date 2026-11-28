@@ -283,6 +283,33 @@ fn with_only_publicnode_a_missing_receipt_is_transient_not_fatal() {
 }
 
 #[test]
+fn logs_shrink_to_a_200_block_limit_worded_as_limited_to() {
+    let endpoint = serve(with_id(|_, params, _| {
+        let number = |field: &str| {
+            u64::from_str_radix(
+                params[0][field].as_str().unwrap().trim_start_matches("0x"),
+                16,
+            )
+            .unwrap()
+        };
+        let span = number("toBlock") - number("fromBlock") + 1;
+        if span > 200 {
+            // The public Base endpoint the ladder desk met on 2026-11-28, word for word.
+            Reply::raw(
+                200,
+                &json!({"id": 1, "jsonrpc": "2.0", "error": {"code": -32614, "message": "eth_getLogs is limited to a 200 range"}}).to_string(),
+            )
+        } else {
+            Reply::result(json!([{"blockNumber": params[0]["fromBlock"]}]))
+        }
+    }));
+    let chain = chain_of(&[&endpoint.url]);
+    let logs = chain.logs(&json!({"address": "0x00"}), 0, 999).unwrap();
+    // 1,000 blocks: 5,000 and 1,000 are refused, then five ranges of 200.
+    assert_eq!(logs.len(), 5);
+}
+
+#[test]
 fn the_classes_of_r1() {
     let body = |code: i64, message: &str| {
         json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}}).to_string()
