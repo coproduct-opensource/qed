@@ -191,7 +191,12 @@ pub fn run(rows: &mut [Row<'_>], idle: &mut dyn FnMut(u64) -> Res<()>) -> Res<Ve
         let mut transient = false;
         if !attributed {
             match bounty::attribute_all(&journals, &mut *rows[0].market) {
-                Ok(()) => attributed = true,
+                Ok(()) => {
+                    attributed = true;
+                    // The line `qed-host` verify waits for (LadderDesk.seesExit):
+                    // the start check passed, every deposit is explained.
+                    println!("ladder: deposits explained by the rows' journals");
+                }
                 Err(error) if crate::chain::is_transient(&*error) => {
                     println!("ladder: degraded: checking deposits: {error}");
                     transient = true;

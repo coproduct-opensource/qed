@@ -1002,6 +1002,9 @@ pub fn run(limits: Limits, journal: &Shared, market: &mut dyn Market) -> Res<Sto
             attribute(journal, market)
         }
         .and_then(|()| {
+            if !attributed {
+                println!("bounty: deposits explained by the journal");
+            }
             attributed = true;
             step(limits, journal, market, first, 0).and_then(|next| match next {
                 Next::Stop(stop) => Ok(Some(stop)),
