@@ -12,6 +12,7 @@ pub mod doc;
 pub mod docs;
 pub mod harness;
 pub mod html;
+pub mod inbox_pages;
 pub mod ledger;
 pub mod live;
 pub mod market;
@@ -171,6 +172,10 @@ pub struct Mainnet {
     /// (proofs/commerce/Savings.lean). Absent: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referrals: Vec<market::savings::ReferralInput>,
+    /// The hosted inbox for outside buyers (`inbox_pages`). Absent: not
+    /// running, and its pages send nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<inbox_pages::InboxInput>,
 }
 
 /// The wallets and limits the status page's queries name.
@@ -1216,6 +1221,7 @@ pub fn site(input: &Input, repository: &Path, options: &Options) -> Res<Vec<(Str
             rounds.as_deref(),
         ));
         docs_list.push(post::page(m, fee_bps));
+        docs_list.extend(inbox_pages::pages(m));
     }
     if let Some(page) = status::page(input, status_snapshot.as_ref()) {
         docs_list.push(page);

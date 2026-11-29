@@ -184,3 +184,99 @@ and arrives later, so the pick is the same. The inbox now holds it once.
 Not built yet: the HTTP boundary, with its DPoP proofs and a session bound
 to a wallet signature (no bearer path); web push; the iroh offer intake;
 and `/post` and `/desk/<task>` on the site (step 3). Nothing is deployed.
+
+## Step 3 (built, 2026-11-29)
+
+**The boundary** (`contracts/agents/src/inbox/serve.rs`). `Service` is one
+`Handler`, the trait a buyer's desk implements, so it mounts on the same
+iroh and HTTP adapters. Every request is checked by the desk's own DPoP
+verifier (`dpop::authenticate`): the ES256 signature, `htm`, `htu`, `iat`
+within 120 seconds, and a `jti` not seen before. The `jti` set, the sessions
+and the registered posts are in memory; a restart loses all three, and each
+buyer signs in and registers again.
+
+- **Sign-in.** `POST /inbox/challenge` issues a nonce bound to the DPoP key
+  that asked. The wallet signs the challenge text, which names the origin
+  and that key's thumbprint, with EIP-191 `personal_sign`. That form was
+  chosen because every EIP-1193 wallet offers it and shows the text as
+  written, while EIP-712 would add a typed schema to a message that only
+  needs to be read. `POST /inbox/session` recovers the wallet. The session
+  is the pair (wallet, key thumbprint). The challenge is single use and
+  lasts 300 seconds; the session lasts 12 hours. There is no cookie and no
+  token: a request with another key has no session.
+- **Draft.** `POST /inbox/draft` returns the board's `post` call for the
+  buyer's terms, made by the Rust reference (`post_call`). It names this
+  inbox's node, address and key, so sellers offer here and the orders'
+  context is the inbox's. The page sends it from the buyer's wallet.
+- **Register.** `POST /inbox/posts` reads the board's notice of the post in
+  the block the buyer names. Nothing is held unless all of these hold:
+  - the notice's poster is the session's wallet;
+  - the post names this vault and this inbox's key;
+  - the policy is the one the task commits to (`Posted::new`).
+- **Read.** `GET /inbox/posts/<id>`, for the poster's session only, returns:
+  - the phase, the close time and the number of offers held;
+  - the winner's order, reviewed again at read time;
+  - once the window has closed, the EIP-712 typed data the wallet signs.
+- **Sign.** `POST /inbox/posts/<id>/signature` builds the payment header
+  around the buyer's 65-byte signature (`signature_header` on a fresh
+  review) and relays it only as `Inbox::signature` decides.
+- **Sellers.** `POST /task/<id>/offer` (202 with a ticket and close time)
+  and `GET /task/<id>/offer/<ticket>` answer as a desk collecting offers
+  does:
+  - 200 with the signature header once it is relayed;
+  - 202 while the window is open or the buyer has not yet signed;
+  - 409 outbid, or 410 if the buyer did not sign in time;
+  - 404 to any key other than the one that made the offer.
+
+  A seller's agent needs no change.
+
+**The pages** (`contracts/site/src/inbox_pages.rs`, `qed.js` section 7).
+
+- **`/post/wallet`**: choose a catalogue row or paste the statement's hashes
+  and policy, set the cap and the deadlines, and connect the wallet. The
+  page then checks the wallet's chain, its USDC (`balanceOf`) against the
+  cap and its ETH against zero, sends the drafted call, waits for the
+  receipt, and registers.
+- **`/desk#<id>`** shows the post every 15 seconds and asks the wallet for
+  `eth_signTypedData_v4` over the typed data the inbox returned.
+
+The tab's DPoP key is a non-extractable WebCrypto P-256 key kept in
+IndexedDB. The script encodes no calldata and no typed data. The path `/post`
+already holds the command-line page, so the wallet page is `/post/wallet`.
+`/desk` takes the ID in the fragment because the site is static files.
+Without an `inbox` input the pages say "Not open yet" and the script shows no
+control.
+
+**Tested** (agents `inbox::serve::tests`; site `inbox_pages::tests`):
+- the flow from sign-in to funding: two sellers, the cheaper wins; signatures
+  before the close, over the dearer order and from another wallet are
+  refused; the relayed header funds once through `admit_header`; the outbid
+  seller gets 409 and another key gets 404;
+- the proof refusals: no proof, another key (a copied session), replay,
+  stale `iat`, wrong method, wrong URI;
+- wallet A registering wallet B's post (403), and a post that does not name
+  this inbox's key (409);
+- a challenge used by another key, reused or expired;
+- `personal_sign` with v as 27/28 and 0/1;
+- the draft is byte for byte the reference `post` call and its post
+  registers;
+- the typed data, hashed by a separate EIP-712 encoder that reads only the
+  JSON, equals `vault::authorization_digest`;
+- every element ID the script reads is on its page, the script calls the
+  inbox's routes, and with no inbox input the pages send nothing.
+
+**Not built:**
+- no browser test; the repository has no headless browser harness;
+- no deployment. Routing `/inbox/*` to the service is a host change, the
+  service has no binary or command yet, and the origin must equal the `htu`
+  the page signs (`location.origin`);
+- web push;
+- an iroh endpoint for the inbox. The `Handler` mounts on
+  `iroh_net::serve_with` as a desk does, but no command starts one;
+- serving the statement blob for a catalogue row, which sellers fetch from
+  the buyer's node;
+- statement upload;
+- the catalogue's contents;
+- persistence across restarts.
+
+v0 is not offered to the public until the owner's legal review.
