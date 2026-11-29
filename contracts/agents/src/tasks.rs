@@ -33,7 +33,9 @@
 //!   the board and the buyer's pending nonce, never by posting again: one
 //!   journal makes at most one post (`at_most_one_post`);
 //! - `task-withdraw` withdraws a journaled post nobody was signed for
-//!   (`bounty::close`; `journaled_post_is_withdrawable`);
+//!   (`bounty::close`; `journaled_post_is_withdrawable`), or, since
+//!   2026-11-29, the post an ended order (settled, or refunded and claimed)
+//!   left live on the board (`withdrawEnded`; `withdraw_ended_only_after_end`);
 //! - `task-refund` refunds and claims back a funded order past its delivery
 //!   deadline (`bounty::finish`; `late_funded_order_is_refundable`), and
 //!   refuses before it;
@@ -493,7 +495,8 @@ pub fn post_tasks(args: &[String]) -> Res<()> {
 }
 
 /// `task-withdraw`: withdraw the first row's post if nobody was signed for
-/// it (resolving an intent first, as a restart does), and end its journal.
+/// it (resolving an intent first, as a restart does), or the post its ended
+/// order left live, and end its journal.
 /// Further pairs are the desk's other rows, whose journals are read so that
 /// their deposits are explained (rule 8), and never written. The desk must
 /// not be running.

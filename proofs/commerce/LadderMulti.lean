@@ -211,6 +211,9 @@ inductive Act where
   | settled (row : Nat)
   | refunded (row : Nat)
   | lapsed (row : Nat)
+  /-- `task-withdraw` on a row whose order has ended (settled, or refunded
+      and claimed) while its post is still live: `LadderPost.withdrawEnded`. -/
+  | withdrawEnded (row id : Nat)
   | tick (seconds : Nat)
   deriving DecidableEq, Repr
 
@@ -316,6 +319,11 @@ def execWith (d : Drop) (c : Config) (s : State) : Act → Option State
           stale := upd s.stale r (s.orderBy r :: s.stale r) }
       else none
     | _ => none
+  | .withdrawEnded r id =>
+    if r ∈ c.ids ∧ (jOf d s r).open_ = .none ∧ (id, false) ∈ s.board r
+        ∧ (s.phase r = .settled ∨ (s.phase r = .refunded ∧ s.owed = 0)) then
+      some { s with board := upd s.board r (LadderPost.withdrawIn id (s.board r)) }
+    else none
   | .tick n => some { s with now := s.now + n }
 
 /-- The desk. -/
@@ -971,6 +979,16 @@ theorem step_minv {c : Config} (wf : c.ids.Nodup) {s t : State} {a : Act}
         simp [proj, upd]
       · exact lp_frame (h.lp x hx) (by simp [upd, hxr]) rfl rfl rfl rfl (by simp [upd, hxr]) rfl
     · cases e
+  | withdrawEnded r id =>
+    simp only [exec, execWith, jOf_model] at e
+    obtain ⟨⟨hr, idle, live, ended⟩, rfl⟩ := ite_some e
+    refine ⟨fun x hx => ?_, h.ri, h.f1, h.fl, h.fe, h.ex, h.over⟩
+    by_cases hxr : x = r
+    · subst hxr
+      refine LadderPost.step_inv (k := terms c x) (h.lp x hx) <|
+        step_to (LadderPost.Step.withdrawEnded (proj s x) id idle live ended) ?_
+      simp [proj, upd]
+    · exact lp_frame (h.lp x hx) rfl (by simp [upd, hxr]) rfl rfl rfl rfl rfl
   | tick n =>
     simp only [exec, execWith] at e
     cases e
@@ -1129,7 +1147,7 @@ theorem journal_frame {c : Config} {s t : State} {a : Act} (e : exec c s a = som
     split at e
     · obtain ⟨_, rfl⟩ := ite_some e; exact ⟨0, fun _ _ => rfl⟩
     · cases e
-  case restart | settle r =>
+  case restart | settle r | withdrawEnded r id =>
     obtain ⟨_, rfl⟩ := ite_some e; exact ⟨0, fun _ _ => rfl⟩
   case claim | tick n =>
     cases e; exact ⟨0, fun _ _ => rfl⟩
@@ -1230,6 +1248,25 @@ example : (after .model ladder 110000000 (relapse ++ [.offer 11 102 b2, .fund 1]
     (fun s => (s.funds 1, s.usdc, committed ladder s)) = some (1, 70000000, 70000000) := by decide
 /-- G10: the lapsed order cannot be funded once the post has reopened. -/
 example : (after .model ladder 110000000 (relapse ++ [.fund 1])).isSome = false := by decide
+
+/-- G11 (2026-11-29): S0007's order is funded and goes undelivered past the
+delivery deadline; it is refunded and claimed and the journal closes, with
+the post still live. `withdrawEnded` takes it off the board and leaves the
+other rows' journals and the wallet as they were. It is refused before the
+claim, and while the order is signed for. -/
+def refundedS7 : List Act :=
+  three ++ [.offer 17 107 b1, .fund 7, .tick 689430, .refund 7, .claim, .refunded 7]
+example : (after .model ladder 110000000 refundedS7).map
+    (fun s => ((s.j 7).open_ == .none, s.board 7, s.usdc)) =
+    some (true, [(17, false)], 110000000) := by decide
+example : (after .model ladder 110000000 (refundedS7 ++ [.withdrawEnded 7 17])).map
+    (fun s => (s.board 7, (s.j 1).open_ == .posted 11, (s.j 6).open_ == .posted 16, s.usdc)) =
+    some ([(17, true)], true, true, 110000000) := by decide
+example : (after .model ladder 110000000
+    (three ++ [.offer 17 107 b1, .fund 7, .tick 689430, .refund 7, .withdrawEnded 7 17])).isSome
+    = false := by decide
+example : (after .model ladder 110000000 (three ++ [.offer 17 107 b1, .withdrawEnded 7 17])).isSome
+    = false := by decide
 
 /-- A restarted desk does not post S0001 again: its journal counts the post. -/
 example : (after .model ladder 110000000 (resumed ++ [.intent 1 12])).isSome = false := by decide

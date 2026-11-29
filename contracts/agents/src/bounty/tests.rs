@@ -357,7 +357,9 @@ impl Market for Fake {
         let withdrawn = world.board.get_mut(&task).expect("a posted task");
         assert!(!*withdrawn, "withdrawn twice");
         *withdrawn = true;
-        world.posts -= 1;
+        // `posts` no longer counts an ended order's post (`check_settled`,
+        // `recover`): withdrawing one (`LadderPost.withdrawEnded`) leaves it.
+        world.posts = world.posts.saturating_sub(1);
         world.withdrawals += 1;
         Ok("0xwithdraw".into())
     }
@@ -2023,5 +2025,121 @@ fn journals_from_before_savings_still_replay() {
         let ledger = replay(&text).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(ledger.referrals.is_empty() && ledger.owed.is_empty());
         println!("{p}: {} lines replay", text.lines().count());
+    }
+}
+
+/// `LadderPost.withdrawEnded`, 2026-11-29: S0007's order was funded, went
+/// undelivered, was refunded and claimed, and the row stopped at its refund
+/// limit, leaving its post live on the board with nothing serving it.
+/// `task-withdraw` takes that post off the board, and the journal, shaped as
+/// S0007's on the host (opened, intent, posted, signed, refunded, stopped),
+/// replays with the withdrawal. Red before: closing journaled `stopped` and
+/// withdrew nothing.
+#[test]
+fn task_withdraw_takes_a_refunded_orders_live_post_off_the_board() {
+    let (path, world) = (scratch(), ladder_chain());
+    {
+        let journal = open(&path);
+        let mut fake = Fake::new(&world, &journal);
+        fake.script = Some(Box::new(|fake: &mut Fake| {
+            if fake
+                .open_task()
+                .is_some_and(|task| fake.desks.contains(&task.id))
+            {
+                let digest = fake.sign(100);
+                fake.world.borrow_mut().fund(digest);
+                fake.kill = Some(("phase", false));
+            }
+        }));
+        assert!(run(ONE_SHOT, &journal, &mut fake).is_err());
+    }
+    let journal = open(&path);
+    let deliver_by = match journal.lock().unwrap().ledger().open.clone() {
+        Some(Open::Signed(_, order)) => order.order.deliver_by,
+        other => panic!("{other:?}"),
+    };
+    world.borrow_mut().clock = deliver_by + 1;
+    let mut fake = Fake::new(&world, &journal);
+    finish(&journal, &mut fake).unwrap();
+    assert_eq!(run(ONE_SHOT, &journal, &mut fake).unwrap(), Stop::Refunds);
+    let task = journal
+        .lock()
+        .unwrap()
+        .ledger()
+        .ended
+        .expect("an ended post");
+    // The post is still live on the board, and nothing serves it.
+    assert_eq!(
+        (world.borrow().board[&task], world.borrow().withdrawals),
+        (false, 0)
+    );
+
+    let journal = open(&path);
+    let mut fake = Fake::new(&world, &journal);
+    close(&journal, &mut fake).unwrap();
+    assert_eq!(
+        (world.borrow().board[&task], world.borrow().withdrawals),
+        (true, 1)
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let events: Vec<&str> = text
+        .lines()
+        .map(|line| {
+            let at = line.find("\"event\":\"").unwrap() + 9;
+            &line[at..at + line[at..].find('"').unwrap()]
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "opened",
+            "intent",
+            "posted",
+            "signed",
+            "refunded",
+            "stopped",
+            "withdrawn",
+            "stopped"
+        ]
+    );
+    // It replays, with nothing open and nothing left to withdraw.
+    let journal = open(&path);
+    assert_eq!(journal.lock().unwrap().ledger().open, None);
+    assert_eq!(journal.lock().unwrap().ledger().ended, None);
+    let mut fake = Fake::new(&world, &journal);
+    close(&journal, &mut fake).unwrap();
+    assert_eq!(world.borrow().withdrawals, 1);
+}
+
+/// A withdrawal line is admitted only for an unsigned post or an ended
+/// order's post: never over a signed order, nor for a post the journal
+/// never held.
+#[test]
+fn a_withdrawal_is_refused_over_a_signed_order_or_a_strange_post() {
+    let (path, world) = (scratch(), ladder_chain());
+    let journal = open(&path);
+    let mut fake = Fake::new(&world, &journal);
+    fake.script = Some(Box::new(|fake: &mut Fake| {
+        if fake
+            .open_task()
+            .is_some_and(|task| fake.desks.contains(&task.id))
+        {
+            fake.sign(100);
+            fake.kill = Some(("phase", false));
+        }
+    }));
+    assert!(run(ONE_SHOT, &journal, &mut fake).is_err());
+    let task = match journal.lock().unwrap().ledger().open.clone() {
+        Some(Open::Signed(task, _)) => task.id,
+        other => panic!("{other:?}"),
+    };
+    for id in [task, [9; 32]] {
+        let refused = journal.lock().unwrap().record(Entry::Withdrawn {
+            task: id,
+            transaction: "0x".into(),
+            block: 1,
+            reason: Withdrawal::Closed,
+        });
+        assert!(refused.is_err());
     }
 }

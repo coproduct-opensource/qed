@@ -151,6 +151,17 @@ inductive Step (k : Terms) : State → State → Prop where
       (empty : s.phase = .empty) (late : s.orderBy < s.now) :
       Step k s { s with open_ := .posted id, stale := s.orderBy :: s.stale }
   | tick (s : State) (n : Nat) : Step k s { s with now := s.now + n }
+  /-- `task-withdraw` on a journal whose order has ended: nothing is open,
+      the order settled or was refunded and claimed, and the post it
+      answered is still live on the board. Since 2026-11-29 (S0007: its
+      order was refunded undelivered at block 63,647,092 and the row stopped
+      at its refund limit, leaving the post live until 3 December with
+      nothing serving it). Before then `task-withdraw` withdrew only a
+      journaled `posted`. -/
+  | withdrawEnded (s : State) (id : Nat) (idle : s.open_ = .none)
+      (live : (id, false) ∈ s.board)
+      (ended : s.phase = .settled ∨ (s.phase = .refunded ∧ s.owed = 0)) :
+      Step k s { s with board := withdrawIn id s.board }
 
 /-- A fresh journal: nothing open, nothing posted, nothing in flight. -/
 def initial (usdc eth now : Nat) : State :=
@@ -482,6 +493,38 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
         rcases hd with hd | hd
         · subst hd; exact late
         · exact h.staleLate d hd
+  | withdrawEnded id idle live ended =>
+      have flight : s.inflight = none := by
+        cases hf : s.inflight with
+        | none => rfl
+        | some x => have := h.flight x hf; rw [idle] at this; cases this
+      have notFresh : s.fresh = false := by
+        cases hf : s.fresh with
+        | false => rfl
+        | true =>
+            obtain ⟨_, _, y, hy⟩ := h.fresh hf
+            rw [idle] at hy; cases hy
+      have posted1 : s.posted ≠ 0 := fun hp => by
+        have := h.before hp _ live
+        rw [idle] at this; cases this
+      constructor
+      · have := h.one; simp [flight, length_withdrawIn] at this ⊢; exact this
+      · intro x hx; simp [flight] at hx
+      · intro hf; simp [notFresh] at hf
+      · intro hp; exact absurd hp posted1
+      · intro x hx; rw [idle] at hx; cases hx
+      · intro x hx; rw [idle] at hx; simp at hx
+      · intro x hx; rw [idle] at hx; cases hx
+      · exact h.atMostOne
+      · intro x hx; rw [idle] at hx; cases hx
+      · intro x hx _
+        exfalso
+        simp only [withdrawIn, List.mem_map] at hx
+        obtain ⟨e, he, hee⟩ := hx
+        have := board_one h.board_le live he
+        subst this
+        simp at hee
+      · exact h.staleLate
 
 theorem reachable_inv {k : Terms} {usdc eth now : Nat} {s : State}
     (r : Reachable k (initial usdc eth now) s) : Inv s := by
@@ -581,6 +624,76 @@ theorem lapse_reopens {k : Terms} {s : State} {id : Nat} (open_ : s.open_ = .sig
   ⟨_, Step.lapsed s id open_ empty late, rfl,
     fun by_ within => ⟨_, Step.sign _ id by_ within rfl, rfl, rfl⟩⟩
 
+/-- **A withdrawal never pulls a post out from under an order.** Whatever
+    step takes a live post off the board, nothing was signed for it then:
+    either the journal had the post open and unsigned (`withdraw`), or
+    nothing was open and the order that answered it had settled, or had
+    been refunded and claimed (`withdrawEnded`). A signed order, whether
+    fundable inside its window or funded and awaiting delivery, is never
+    left without its post. -/
+theorem withdraw_ended_only_after_end {k : Terms} {usdc eth now : Nat} {s t : State}
+    (r : Reachable k (initial usdc eth now) s) (step : Step k s t) {id : Nat}
+    (was : (id, false) ∈ s.board) (gone : (id, true) ∈ t.board) :
+    (∀ x, s.open_ ≠ .signed x) ∧
+      (s.open_ = .posted id ∨
+        (s.open_ = .none ∧ (s.phase = .settled ∨ (s.phase = .refunded ∧ s.owed = 0)))) := by
+  have h := reachable_inv r
+  have same : (id, true) ∈ s.board → False := fun hg => by
+    have := board_one h.board_le was hg; simp at this
+  have byWithdraw : ∀ x, (id, true) ∈ withdrawIn x s.board → x = id := by
+    intro x hg
+    simp only [withdrawIn, List.mem_map] at hg
+    obtain ⟨e, he, hee⟩ := hg
+    have := board_one h.board_le was he
+    subst this
+    by_cases hx : id = x
+    · exact hx.symm
+    · simp [hx] at hee
+  cases step with
+  | mine x sent =>
+      exfalso
+      have one := h.one
+      simp [sent] at one
+      rw [one] at was; simp at was
+  | withdraw x open_ live =>
+      have := byWithdraw x gone; subst this
+      exact ⟨fun y hy => (by rw [open_] at hy; cases hy), Or.inl open_⟩
+  | withdrawEnded x idle live ended =>
+      have := byWithdraw x gone; subst this
+      exact ⟨fun y hy => (by rw [idle] at hy; cases hy), Or.inr ⟨idle, ended⟩⟩
+  | _ => exact (same gone).elim
+
+/-- **An ended order's post is withdrawn.** With nothing open and the order
+    settled, or refunded and claimed, `task-withdraw` is enabled, and after
+    it no post of this journal is live. -/
+theorem ended_post_is_withdrawn {k : Terms} {usdc eth now : Nat} {s : State}
+    (r : Reachable k (initial usdc eth now) s) {id : Nat} (idle : s.open_ = .none)
+    (live : (id, false) ∈ s.board)
+    (ended : s.phase = .settled ∨ (s.phase = .refunded ∧ s.owed = 0)) :
+    ∃ t, Step k s t ∧ (id, true) ∈ t.board ∧ ∀ x, (x, false) ∉ t.board := by
+  have h := reachable_inv r
+  refine ⟨_, Step.withdrawEnded s id idle live ended, ?_, ?_⟩
+  · simp only [withdrawIn, List.mem_map]; exact ⟨(id, false), live, by simp⟩
+  · intro x hx
+    simp only [withdrawIn, List.mem_map] at hx
+    obtain ⟨e, he, hee⟩ := hx
+    have := board_one h.board_le live he
+    subst this
+    simp at hee
+
+/-- **A live post nothing serves has an ended order.** The state S0007 was
+    left in on 2026-11-29: nothing open and the post live. `served` says the
+    phase is then not `empty`: an order answered the post, so the only step
+    left for the post is `withdrawEnded` once that order has settled or been
+    refunded and claimed. -/
+theorem live_unserved_has_an_order {k : Terms} {usdc eth now : Nat} {s : State}
+    (r : Reachable k (initial usdc eth now) s) {id : Nat} (live : (id, false) ∈ s.board)
+    (idle : s.open_ = .none) : s.phase ≠ .empty := by
+  intro e
+  have := (reachable_inv r).served id live e
+  rw [idle] at this
+  rcases this with h | h | h <;> cases h
+
 /-! ## Mutant: a lapse that closes the journal
 
 The rule before 2026-11-28: `lapsed` took `.signed id` to `.none`. One
@@ -615,6 +728,35 @@ theorem mutant_lapseCloses_breaks_live_post_is_served :
   have := h (by simp [signedLate]) rfl
   simp at this
 
+
+/-! ## Mutant: a withdrawal guarded by liveness alone
+
+A `task-withdraw` that asked only that the post be live would withdraw it
+from under a signed order still inside its funding window: from the
+reachable state below (task 7 signed at an order fundable until 50, now 40)
+it takes `(7, false)` off the board while `.signed 7` is open, which
+`withdraw_ended_only_after_end` excludes. -/
+
+def signedOpen : State :=
+  { open_ := .signed 7, posted := 1, board := [(7, false)], inflight := none, fresh := false,
+    phase := .empty, owed := 0, now := 40, usdc := 40, eth := 0, orderBy := 50, stale := [] }
+
+theorem signedOpen_reachable : Reachable k₀ (initial 40 0 0) signedOpen := by
+  have r1 := Reachable.next (Reachable.start (k := k₀) (start := initial 40 0 0))
+    (Step.intent _ 7 rfl rfl (by simp [State.onBoard, initial]) (by decide) (by decide))
+  have r2 := Reachable.next r1 (Step.send _ 7 rfl rfl rfl)
+  have r3 := Reachable.next r2 (Step.mine _ 7 rfl)
+  have r4 := Reachable.next r3 (Step.found _ 7 rfl (by simp))
+  have r5 := Reachable.next r4 (Step.sign _ 7 50 (by decide) rfl)
+  exact Reachable.next r5 (Step.tick _ 40)
+
+theorem mutant_withdrawAny_breaks_withdraw_ended_only_after_end :
+    (7, false) ∈ signedOpen.board ∧ signedOpen.phase = .empty ∧
+      signedOpen.now ≤ signedOpen.orderBy ∧
+      (7, true) ∈ ({ signedOpen with board := withdrawIn 7 signedOpen.board } : State).board ∧
+      ¬ (∀ x, signedOpen.open_ ≠ .signed x) :=
+  ⟨by simp [signedOpen], rfl, by decide, by simp [signedOpen, withdrawIn], fun h => h 7 rfl⟩
+
 end Nucleus.ProofCommerce.LadderPost
 
 namespace Nucleus.ProofCommerce.LadderPost
@@ -641,4 +783,15 @@ namespace Nucleus.ProofCommerce.LadderPost
 #guard_msgs in #print axioms lapse_reopens
 /-- info: 'Nucleus.ProofCommerce.LadderPost.mutant_lapseCloses_breaks_live_post_is_served' depends on axioms: [propext] -/
 #guard_msgs in #print axioms mutant_lapseCloses_breaks_live_post_is_served
+end Nucleus.ProofCommerce.LadderPost
+
+namespace Nucleus.ProofCommerce.LadderPost
+/-- info: 'Nucleus.ProofCommerce.LadderPost.withdraw_ended_only_after_end' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms withdraw_ended_only_after_end
+/-- info: 'Nucleus.ProofCommerce.LadderPost.ended_post_is_withdrawn' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ended_post_is_withdrawn
+/-- info: 'Nucleus.ProofCommerce.LadderPost.live_unserved_has_an_order' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms live_unserved_has_an_order
+/-- info: 'Nucleus.ProofCommerce.LadderPost.mutant_withdrawAny_breaks_withdraw_ended_only_after_end' depends on axioms: [propext] -/
+#guard_msgs in #print axioms mutant_withdrawAny_breaks_withdraw_ended_only_after_end
 end Nucleus.ProofCommerce.LadderPost

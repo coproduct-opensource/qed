@@ -302,6 +302,11 @@ pub struct Ledger {
     /// journal written before 2026-11-28 may hold an intent for a new post
     /// right after the lapse (it closed the journal then), and still replays.
     reopened: Option<Hash>,
+    /// The post whose order ended (settled, or refunded and claimed) while
+    /// the post stayed on the board: what `task-withdraw` takes off it
+    /// (`LadderPost.withdrawEnded`, 2026-11-29). Cleared by its withdrawal
+    /// or by the next intent.
+    pub ended: Option<Hash>,
     lines: usize,
 }
 
@@ -321,6 +326,7 @@ impl Ledger {
             referrals: vec![],
             owed: vec![],
             reopened: None,
+            ended: None,
             lines: 1,
         }
     }
@@ -354,7 +360,10 @@ impl Ledger {
                 self.owed.retain(|s| s != share);
                 open
             }
-            (Entry::Intent(task), None) => Some(Open::Intent(task.clone())),
+            (Entry::Intent(task), None) => {
+                self.ended = None;
+                Some(Open::Intent(task.clone()))
+            }
             // Before 2026-11-28 a lapse closed the journal and the next post
             // followed, leaving the lapsed one live on the board. Nothing
             // writes this shape now: a reopened post is withdrawn or signed for.
@@ -395,7 +404,15 @@ impl Ledger {
                 self.checkpoint = self.checkpoint.max(*block);
                 None
             }
-            (Entry::Withdrawn { .. }, _) => return Err("only an unsigned post is withdrawn"),
+            // An ended order's post, still live: `task-withdraw` since 2026-11-29.
+            (Entry::Withdrawn { task, block, .. }, None) if self.ended == Some(*task) => {
+                self.ended = None;
+                self.checkpoint = self.checkpoint.max(*block);
+                None
+            }
+            (Entry::Withdrawn { .. }, _) => {
+                return Err("only an unsigned post, or an ended order's, is withdrawn");
+            }
             (
                 Entry::Settled {
                     digest,
@@ -403,20 +420,22 @@ impl Ledger {
                     block,
                     ..
                 },
-                Some(Open::Signed(_, order)),
+                Some(Open::Signed(task, order)),
             ) if *digest == order.digest => {
                 if *paid != order.amount {
                     return Err("a settlement pays the order's amount");
                 }
                 self.spent += paid;
                 self.settled += 1;
+                self.ended = Some(task.id);
                 self.checkpoint = self.checkpoint.max(*block);
                 None
             }
-            (Entry::Refunded { digest, block }, Some(Open::Signed(_, order)))
+            (Entry::Refunded { digest, block }, Some(Open::Signed(task, order)))
                 if *digest == order.digest =>
             {
                 self.refunded += 1;
+                self.ended = Some(task.id);
                 self.checkpoint = self.checkpoint.max(*block);
                 None
             }
@@ -1321,6 +1340,23 @@ pub fn close_beside(journal: &Shared, others: &[Shared], market: &mut dyn Market
         let record = |entry: Entry| -> Res<()> { locked(journal)?.record(entry) };
         match open {
             None => {
+                // An ended order's post still on the board: take it off
+                // (`LadderPost.withdrawEnded`). Nothing is open, so no order
+                // is signed for, fundable or awaiting delivery.
+                let ended = locked(journal)?.ledger().ended;
+                if let Some(task) = ended
+                    && market.on_board(task)?
+                {
+                    let transaction = market.withdraw(task)?;
+                    let block = market.block()?;
+                    record(Entry::Withdrawn {
+                        task,
+                        transaction,
+                        block,
+                        reason: Withdrawal::Closed,
+                    })?;
+                    continue;
+                }
                 return record(Entry::Stopped {
                     reason: "closed by the operator".into(),
                 });
