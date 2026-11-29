@@ -304,13 +304,25 @@ impl Snapshot {
 }
 
 pub fn rpc(url: &str, method: &str, params: Value) -> Res<Value> {
+    rpc_with(url, method, params, 64, 60)
+}
+
+/// One attempt, 30 seconds at most: for a caller with other endpoints to
+/// try (`market::prefetch`), where waiting out one endpoint's backoff costs
+/// more than asking the next.
+pub fn rpc_once(url: &str, method: &str, params: Value) -> Res<Value> {
+    rpc_with(url, method, params, 0, 30)
+}
+
+fn rpc_with(url: &str, method: &str, params: Value, most_wait: u64, timeout: u64) -> Res<Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .timeout_global(Some(std::time::Duration::from_secs(timeout)))
         .build()
         .into();
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     // Transient failures (see `transient`) are retried with backoff: 2, 4, ...
-    // 64 seconds, about two minutes in all. Any other failure is reported as it is.
+    // `most_wait` seconds (64: about two minutes in all). Any other failure is
+    // reported as it is.
     let mut wait = 2;
     let reply: Value = loop {
         let attempt = agent
@@ -320,7 +332,7 @@ pub fn rpc(url: &str, method: &str, params: Value) -> Res<Value> {
             .and_then(|mut response| response.body_mut().read_json::<Value>());
         match attempt {
             Ok(reply) => break reply,
-            Err(error) if transient(&error) && wait <= 64 => {
+            Err(error) if transient(&error) && wait <= most_wait => {
                 std::thread::sleep(std::time::Duration::from_secs(wait));
                 wait *= 2;
             }
