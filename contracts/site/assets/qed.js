@@ -7,7 +7,9 @@
 // (the date and today's labels, kept in this browser's storage). No cookie,
 // no identifier. (5) On /visits, the published weeks (and earlier days)
 // from /analytics/published. (6) On /visits, the acceptance rule run on the
-// analytics claim, downloaded only when asked for.
+// analytics claim, downloaded only when asked for. (7) On /post/wallet and
+// /desk, a buyer's own wallet (EIP-1193) posts and signs through the inbox
+// on this origin; the tab keeps a non-extractable P-256 key for DPoP.
 "use strict";
 (function () {
   document.querySelectorAll("button[data-copy]").forEach(function (button) {
@@ -553,4 +555,208 @@
       run.disabled = false;
     }
   });
+})();
+
+// (7) /post/wallet and /desk. The wallet is the buyer's (window.ethereum):
+// it sends the board's post call and signs the winning order's token
+// authorization. The inbox on this origin (/inbox/*) holds offers and makes
+// the post call and the typed data from its Rust definitions; this script
+// encodes neither. Every call carries a DPoP proof from a P-256 key made in
+// this tab, which cannot be exported; it is kept in this browser's
+// IndexedDB so a reload keeps the session.
+(function inbox() {
+  var postBox = document.getElementById("inbox-post");
+  var deskBox = document.getElementById("inbox-desk");
+  if (!postBox && !deskBox) return;
+  var box = postBox || deskBox;
+  var status = document.getElementById("inbox-status");
+  function say(text, cls) { status.className = cls || ""; status.textContent = text; }
+  var cfgEl = document.getElementById("inbox-config");
+  var cfg = cfgEl ? JSON.parse(cfgEl.textContent) : { open: false };
+  if (!cfg.open) return;
+  box.hidden = false;
+  if (!window.ethereum) { say("No wallet in this browser (window.ethereum is absent).", "bad"); return; }
+  if (!window.crypto || !crypto.subtle || !window.indexedDB) { say("This browser lacks WebCrypto or IndexedDB.", "bad"); return; }
+
+  function b64url(bytes) {
+    var s = ""; bytes = new Uint8Array(bytes);
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function utf8(text) { return new TextEncoder().encode(text); }
+  function hexOf(bytes) {
+    return "0x" + Array.prototype.map.call(new Uint8Array(bytes), function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+  }
+  function store(mode, act) {
+    return new Promise(function (resolve, reject) {
+      var open = indexedDB.open("qed-inbox", 1);
+      open.onupgradeneeded = function () { open.result.createObjectStore("keys"); };
+      open.onerror = function () { reject(open.error); };
+      open.onsuccess = function () {
+        var tx = open.result.transaction("keys", mode);
+        var req = act(tx.objectStore("keys"));
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error); };
+      };
+    });
+  }
+  var keyPair = null, jwk = null;
+  function key() {
+    if (keyPair) return Promise.resolve(keyPair);
+    return store("readonly", function (s) { return s.get("dpop"); }).then(function (found) {
+      if (found) return found;
+      return crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]).then(function (pair) {
+        return store("readwrite", function (s) { return s.put(pair, "dpop"); }).then(function () { return pair; });
+      });
+    }).then(function (pair) {
+      keyPair = pair;
+      return crypto.subtle.exportKey("jwk", pair.publicKey);
+    }).then(function (pub) { jwk = { kty: "EC", crv: "P-256", x: pub.x, y: pub.y }; return keyPair; });
+  }
+  function proof(method, path) {
+    return key().then(function (pair) {
+      var jti = new Uint8Array(32); crypto.getRandomValues(jti);
+      var header = b64url(utf8(JSON.stringify({ typ: "dpop+jwt", alg: "ES256", jwk: jwk })));
+      var claims = b64url(utf8(JSON.stringify({ jti: hexOf(jti).slice(2), htm: method, htu: location.origin + path, iat: Math.floor(Date.now() / 1000) })));
+      var input = header + "." + claims;
+      return crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, utf8(input)).then(function (sig) { return input + "." + b64url(sig); });
+    });
+  }
+  function api(method, path, body) {
+    if (path.indexOf("/inbox/") !== 0) return Promise.reject(new Error("not an inbox path: " + path));
+    return proof(method, path).then(function (dpop) {
+      var init = { method: method, credentials: "omit", headers: { "DPoP": dpop } };
+      if (body !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
+      return fetch(path, init);
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (v) {
+        if (!r.ok) { var e = new Error(v.refused || ("HTTP " + r.status)); e.status = r.status; throw e; }
+        return v;
+      });
+    });
+  }
+  function eth(method, params) { return window.ethereum.request({ method: method, params: params || [] }); }
+  var account = null;
+  function signIn() {
+    return eth("eth_requestAccounts").then(function (accounts) {
+      account = accounts[0];
+      return eth("eth_chainId");
+    }).then(function (chain) {
+      if (parseInt(chain, 16) !== cfg.chainId) throw new Error("the wallet is on chain " + parseInt(chain, 16) + "; switch it to chain " + cfg.chainId);
+      return api("POST", "/inbox/challenge");
+    }).then(function (c) {
+      return eth("personal_sign", [hexOf(utf8(c.message)), account]).then(function (sig) {
+        return api("POST", "/inbox/session", { nonce: c.nonce, signature: sig });
+      });
+    }).then(function (s) { say("Signed in as " + s.wallet + "."); return s; });
+  }
+  function units(text, decimals) {
+    var m = /^\s*(\d+)(?:\.(\d+))?\s*$/.exec(text || "");
+    if (!m) return null;
+    var frac = (m[2] || "").slice(0, decimals);
+    while (frac.length < decimals) frac += "0";
+    return BigInt(m[1] + frac);
+  }
+  var connect = document.getElementById("inbox-connect");
+
+  if (postBox) {
+    var send = document.getElementById("inbox-send");
+    var row = document.getElementById("inbox-row");
+    (cfg.catalogue || []).forEach(function (r, i) {
+      var o = document.createElement("option"); o.value = String(i); o.textContent = r.name + " (cap " + r.cap + " USDC)"; row.appendChild(o);
+    });
+    function val(id) { return document.getElementById(id).value; }
+    function set(id, v) { document.getElementById(id).value = v; }
+    row.addEventListener("change", function () {
+      var r = cfg.catalogue[Number(row.value)];
+      if (!r) return;
+      set("inbox-sha256", r.policy.statementSha256); set("inbox-blake3", r.statementBlake3);
+      set("inbox-claim", r.policy.claim); set("inbox-axioms", (r.policy.permittedAxioms || []).join(","));
+      set("inbox-bytes", r.policy.maximumArtifactBytes); set("inbox-cap", r.cap);
+    });
+    connect.addEventListener("click", function () {
+      signIn().then(function () { send.disabled = false; }, function (e) { say("Not signed in: " + e.message + ".", "bad"); });
+    });
+    send.addEventListener("click", function () {
+      var cap = units(val("inbox-cap"), cfg.decimals);
+      if (cap === null || cap <= 0n) { say("The cap is not an amount of USDC.", "bad"); return; }
+      var now = Math.floor(Date.now() / 1000);
+      var fundBy = now + Math.round(Number(val("inbox-fund")) * 3600);
+      var deliverBy = fundBy + Math.round(Number(val("inbox-deliver")) * 3600);
+      var policy = {
+        statementSha256: val("inbox-sha256").trim(), claim: val("inbox-claim").trim(),
+        permittedAxioms: val("inbox-axioms").split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+        maximumArtifactBytes: Number(val("inbox-bytes")),
+      };
+      send.disabled = true;
+      var balanceCall = { to: cfg.asset, data: "0x70a08231" + account.slice(2).toLowerCase().padStart(64, "0") };
+      eth("eth_call", [balanceCall, "latest"]).then(function (bal) {
+        if (BigInt(bal) < cap) throw new Error("the wallet holds " + BigInt(bal) + " USDC units, less than the cap of " + cap);
+        return eth("eth_getBalance", [account, "latest"]);
+      }).then(function (wei) {
+        if (BigInt(wei) === 0n) throw new Error("the wallet holds no ETH for the post's gas");
+        return api("POST", "/inbox/draft", { policy: policy, statementBlake3: val("inbox-blake3").trim(), cap: cap.toString(), fundBy: fundBy, deliverBy: deliverBy });
+      }).then(function (draft) {
+        say("The wallet is asked to send the post call to the board " + draft.to + ".");
+        return eth("eth_sendTransaction", [{ from: account, to: draft.to, data: draft.data }]).then(function (hash) {
+          say("Sent " + hash + "; waiting for it to be included.");
+          return new Promise(function (resolve, reject) {
+            var tries = 0;
+            (function poll() {
+              eth("eth_getTransactionReceipt", [hash]).then(function (r) {
+                if (r) return r.status === "0x1" ? resolve(r) : reject(new Error("the post reverted"));
+                if (++tries > 100) return reject(new Error("not included after 5 minutes"));
+                setTimeout(poll, 3000);
+              }, reject);
+            })();
+          });
+        }).then(function (receipt) {
+          return api("POST", "/inbox/posts", { id: draft.id, block: parseInt(receipt.blockNumber, 16), policy: draft.policy });
+        });
+      }).then(function (posted) {
+        say("Posted. The desk for it is /desk#" + posted.id + ".", "ok");
+        location.assign("/desk#" + posted.id);
+      }).catch(function (e) {
+        send.disabled = false;
+        say("Not posted: " + e.message + ".", "bad");
+      });
+    });
+  }
+
+  if (deskBox) {
+    var id = location.hash.slice(1);
+    var sign = document.getElementById("desk-sign");
+    var winner = null;
+    function show(elId, text) { document.getElementById(elId).textContent = text; }
+    show("desk-id", id || "(none: open this page as /desk#<post ID>)");
+    function refresh() {
+      if (!id || !account) return;
+      api("GET", "/inbox/posts/" + id).then(function (v) {
+        show("desk-phase", v.phase);
+        show("desk-closes", v.closesAt ? new Date(v.closesAt * 1000).toISOString() : "—");
+        show("desk-offers", String(v.offers));
+        winner = v.winner || null;
+        show("desk-winner", winner
+          ? "order " + winner.ticket + " from " + winner.seller + " for " + winner.amount + " USDC units, fund by " + new Date(winner.fundBy * 1000).toISOString() + ", deliver by " + new Date(winner.deliverBy * 1000).toISOString() + "; review: " + winner.review
+          : "none yet");
+        sign.disabled = !(winner && winner.typedData && v.phase === "awaiting");
+      }, function (e) { say("Could not read the post: " + e.message + ".", "bad"); });
+    }
+    connect.addEventListener("click", function () {
+      signIn().then(function () { refresh(); setInterval(refresh, 15000); }, function (e) { say("Not signed in: " + e.message + ".", "bad"); });
+    });
+    sign.addEventListener("click", function () {
+      if (!winner || !winner.typedData) return;
+      sign.disabled = true;
+      eth("eth_signTypedData_v4", [account, JSON.stringify(winner.typedData)]).then(function (sig) {
+        return api("POST", "/inbox/posts/" + id + "/signature", { ticket: winner.ticket, signature: sig });
+      }).then(function () {
+        say("Signed. The inbox passed the signature to the winning seller, who funds the order.", "ok");
+        refresh();
+      }).catch(function (e) {
+        say("Not passed on: " + e.message + ".", "bad");
+        refresh();
+      });
+    });
+  }
 })();

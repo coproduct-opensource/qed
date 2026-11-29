@@ -136,7 +136,7 @@ impl Refused {
             },
         }
     }
-    fn status(&self) -> u16 {
+    pub(crate) fn status(&self) -> u16 {
         match self {
             Self::Unknown => 404,
             Self::NotOpen | Self::NotRecorded | Self::Outbid => 409,
@@ -304,6 +304,12 @@ pub struct Offered {
 impl Offered {
     pub fn order(&self) -> &vault::Order {
         self.reviewed.order()
+    }
+    /// The reviewed offer, for a buyer that signs elsewhere: the hosted
+    /// inbox builds the payment header around the signature the buyer's own
+    /// wallet made (`inbox::serve`). The inbox holds no key.
+    pub(crate) fn into_reviewed(self) -> ReviewedOffer {
+        self.reviewed
     }
 }
 

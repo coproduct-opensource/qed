@@ -557,13 +557,18 @@ fn no_page_loads_anything_from_another_site() {
     // fixed path on this site, without credentials; the two
     // checkers' (/verify, /visits), only to paths on this site (each guard
     // refuses anything else, and the checker pages' CSP admits only 'self');
-    // and the visit beacon and the /visits table, each to one fixed path on
-    // this site, without credentials.
-    assert_eq!(js.matches("fetch(").count(), 7);
+    // the visit beacon and the /visits table, each to one fixed path on
+    // this site, without credentials; and the inbox pages' calls (/post/wallet,
+    // /desk), only to paths under /inbox/ on this site (the guard refuses
+    // anything else), without credentials, each with a DPoP proof.
+    assert_eq!(js.matches("fetch(").count(), 8);
+    assert_eq!(js.matches("return fetch(path, init);").count(), 1);
+    assert!(js.contains("if (path.indexOf(\"/inbox/\") !== 0) return Promise.reject("));
+    assert!(js.contains("credentials: \"omit\", headers: { \"DPoP\": dpop }"));
     assert_eq!(js.matches("fetch(\"/market/market.json\", {").count(), 1);
     assert_eq!(js.matches("fetch(\"/analytics/beacon\", {").count(), 1);
     assert_eq!(js.matches("fetch(\"/analytics/published\", {").count(), 1);
-    assert_eq!(js.matches("credentials: \"omit\"").count(), 5);
+    assert_eq!(js.matches("credentials: \"omit\"").count(), 6);
     assert!(!js.contains("document.cookie"));
     assert_eq!(js.matches("await fetch(url, {").count(), 3);
     assert_eq!(js.matches("return fetch(url, {").count(), 1);
