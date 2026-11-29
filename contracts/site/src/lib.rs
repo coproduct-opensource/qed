@@ -139,6 +139,10 @@ pub struct Network {
     /// Absent: the page uses its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_range: Option<u64>,
+    /// Further endpoints for the same network, tried after `rpc` by the
+    /// private market scan (`market-private`). The page never reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpcs: Vec<String>,
 }
 
 /// The same contracts on a main network, and the bounty its board carries.

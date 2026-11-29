@@ -132,7 +132,8 @@
       "testnet": false,
       "rpc": "https://base-rpc.publicnode.com",
       "explorer": "https://basescan.org",
-      "logRange": 49999
+      "logRange": 49999,
+      "rpcs": ["https://mainnet.base.org", "https://base.gateway.tenderly.co"]
     },
     "board": {
       "address": "0xd968d5659b3c63cd74d7b4d09345ff3417711038",

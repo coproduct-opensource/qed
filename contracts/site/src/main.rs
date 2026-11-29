@@ -22,6 +22,22 @@
 //!     (read-only JSON-RPC) and write the market index, addresses filtered
 //!     for publication, to OUT: the fixture of contracts/site/tests/market.rs.
 //!     The authors' wallet list is read from authors-wallets.txt beside INPUT.
+//! nucleus-site market-private INPUT INDEX
+//!     The same scan, unfiltered, into a private INDEX kept outside any
+//!     repository: resumed from INDEX's cursor when its block still has the
+//!     hash it recorded, else from the deploy blocks. Log ranges are read
+//!     three at a time across the network's `rpc` and `rpcs`.
+//! nucleus-site roster-build INPUT OWNER_DIR WALLETS OUT
+//!     Our addresses: the published wallets from INPUT, the authors' from
+//!     WALLETS (bare hex), and every `*.address` file under OWNER_DIR (the
+//!     public addresses of our agents' keys). OUT is private (0600, outside
+//!     any repository). docs/rfcs/qed-market-parties-2026-11-29.md.
+//! nucleus-site roster-check OWNER_DIR ROSTER
+//!     Exit 1 when an `*.address` file under OWNER_DIR is not on ROSTER.
+//! nucleus-site market-parties INDEX ROSTER OWNER_DIR
+//!     Every poster, buyer and seller in the private INDEX, classed
+//!     published, author, agent or outside (proofs/commerce/Parties.lean);
+//!     8-hex prefixes only. Refuses while ROSTER misses a key under OWNER_DIR.
 //! nucleus-site card-key-create FILE
 //!     Make a new ES256 card-signing key file (mode 0600); refuses to overwrite.
 //! nucleus-site preview DIR 127.0.0.1:PORT
@@ -105,6 +121,96 @@ fn run(args: &[String]) -> Res<()> {
                 public.events.len(),
                 public.scan.calls
             );
+            Ok(())
+        }
+        [command, input_file, index_file] if command == "market-private" => {
+            use nucleus_site::market::{Index, parties, prefetch::Prefetch};
+            let path = Path::new(input_file);
+            let input = Input::read(path)?;
+            let chain = nucleus_site::market::chain_of(&input)?;
+            let network = &input.mainnet.as_ref().ok_or("main network")?.network;
+            let mut urls = vec![network.rpc.clone()];
+            urls.extend(network.rpcs.iter().cloned());
+            let index_path = Path::new(index_file);
+            if parties::inside_repository(index_path) {
+                return Err(format!("{index_file}: inside a git work tree; the private index is kept outside any repository").into());
+            }
+            let prev: Option<Index> = match fs::read(index_path) {
+                Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let started = std::time::Instant::now();
+            let send = Prefetch::send_http;
+            let mut fetch = Prefetch::new(urls, chain.range, &send);
+            let (index, _) = nucleus_site::market::read(
+                &mut |method, params| fetch.call(method, params),
+                &chain,
+                prev.as_ref(),
+            )?;
+            parties::write_private(index_path, (serde_json::to_string_pretty(&index)? + "\n").as_bytes())?;
+            println!(
+                "{} scan, blocks {} to {}{}; {} events; {} calls ({} requests); {:.1} s; wrote {index_file}",
+                index.scan.kind,
+                index.scan.from,
+                index.scan.to,
+                index.scan.why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default(),
+                index.events.len(),
+                index.scan.calls,
+                fetch.sent.load(std::sync::atomic::Ordering::Relaxed),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        [command, input_file, owner_dir, wallets, out] if command == "roster-build" => {
+            use nucleus_site::market::parties::{self, Roster};
+            let path = Path::new(input_file);
+            let input = Input::read(path)?;
+            let names = nucleus_site::market::names(&input, path.parent().ok_or("input path")?)?;
+            let authors = nucleus_site::market::Names::read_authors(Path::new(wallets))?
+                .ok_or_else(|| format!("{wallets}: not found"))?;
+            let agents = parties::agents_under(Path::new(owner_dir))?;
+            let roster = Roster::new(names.published.clone(), authors, agents);
+            parties::write_private(Path::new(out), (serde_json::to_string_pretty(&roster)? + "\n").as_bytes())?;
+            println!(
+                "roster: {} published, {} authors, {} agent keys; wrote {out}",
+                roster.published.len(),
+                roster.authors.len(),
+                roster.agents.len()
+            );
+            Ok(())
+        }
+        [command, owner_dir, roster_file] if command == "roster-check" => {
+            use nucleus_site::market::parties::{self, Roster};
+            let roster = Roster::read(Path::new(roster_file))?;
+            let missing = parties::missing(&roster, &parties::agents_under(Path::new(owner_dir))?);
+            if missing.is_empty() {
+                println!("ok: every agent key under {owner_dir} is on the roster");
+                Ok(())
+            } else {
+                for g in &missing {
+                    println!("not on the roster: {}… ({})", parties::prefix(&g.address), g.file);
+                }
+                Err(format!("{} agent key(s) missing from the roster: run roster-build", missing.len()).into())
+            }
+        }
+        [command, index_file, roster_file, owner_dir] if command == "market-parties" => {
+            use nucleus_site::market::{Index, parties::{self, Roster}};
+            let roster = Roster::read(Path::new(roster_file))?;
+            // A roster older than a key would class that key outside.
+            let missing = parties::missing(&roster, &parties::agents_under(Path::new(owner_dir))?);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "{} agent key(s) under {owner_dir} are not on the roster (first: {}…): run roster-build",
+                    missing.len(),
+                    parties::prefix(&missing[0].address)
+                )
+                .into());
+            }
+            let index: Index = serde_json::from_slice(&fs::read(index_file)?)?;
+            let seen = parties::seen(&index)?;
+            println!("index: block {}, {} events", index.cursor, index.events.len());
+            print!("{}", parties::report(&roster, &seen));
             Ok(())
         }
         [command, input_file, now] if command == "snapshot-status" => {
