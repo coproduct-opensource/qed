@@ -75,6 +75,7 @@ fn order(task: &TaskRef, digest: u8) -> OrderRef {
 fn signed(task: &TaskRef, digest: u8) -> Signed {
     let order = order(task, digest);
     Signed {
+        seller_key: None,
         id: task.id,
         order: order.order,
         digest: order.digest,
@@ -363,6 +364,7 @@ fn a_lapsed_order_reopens_its_row_for_the_next_signature() {
     j1.lock()
         .unwrap()
         .record(Entry::Signed {
+            seller_key: None,
             task: s1.id,
             order: first.clone(),
         })
@@ -414,6 +416,7 @@ fn a_journal_stopped_after_a_lapse_replays_to_its_open_post() {
         let mut journal = journal.lock().unwrap();
         journal
             .record(Entry::Signed {
+                seller_key: None,
                 task: task.id,
                 order: first.clone(),
             })

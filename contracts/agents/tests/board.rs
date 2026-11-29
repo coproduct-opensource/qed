@@ -1700,3 +1700,64 @@ fn a_referral_is_bound_into_the_salt_and_a_forged_one_is_refused() {
     let signed = buyer.desk.lock().unwrap().signed(&buyer.posted.id).unwrap();
     assert_eq!(signed.referral.map(|(r, _)| r), Some(referrer));
 }
+
+// ---- Seller strikes (proofs/commerce/Strikes.lean) -----------------------------
+
+/// S0007's shape on 2026-11-29: a seller funded an order and never
+/// delivered, and its refund struck the seller's address and the key its
+/// offer came from. On this desk's post (another row) its next offer is
+/// refused before the window holds it, and told when the refusal ends; an
+/// honest seller's offer is held; a new address from the struck key is
+/// refused; once the strike is older than the window the struck seller is
+/// held again (`Strikes.Examples`). Driven red by a desk that never refuses
+/// for strikes: the struck seller's offer was held.
+#[test]
+fn a_struck_seller_is_refused_until_its_strike_expires() {
+    use nucleus_commerce_agents::strikes::{DEFAULT_WINDOW, Rule, Strike};
+    let buyer = Buyer::new();
+    let mut desk = buyer.desk.lock().unwrap();
+    desk.collect_offers(600);
+    let struck = Seller::new();
+    let honest = Seller {
+        keys: keys("honest seller"),
+        ..Seller::new()
+    };
+    let t = now();
+    // The refunded order's delivery deadline: its strike has 100 s left.
+    let due = t + 100 - DEFAULT_WINDOW;
+    let struck_key = [5; 32];
+    let strike = Strike {
+        seller: struck.keys.address(),
+        key: Some(struck_key),
+        due,
+    };
+    desk.check_strikes(Rule::default(), Box::new(move || vec![strike.clone()]));
+    let id = nucleus_commerce_agents::chain::hex(&buyer.posted.id);
+    let order = |s: &Seller, salt: u8| {
+        let mut o = s.order(&buyer, |_| {});
+        o.salt = [salt; 32];
+        o
+    };
+    // The struck address, from a fresh key: refused, until the strike ends.
+    let refused = desk
+        .hold(&id, &header_of(&order(&struck, 1)), t, [9; 32])
+        .unwrap_err();
+    assert_eq!(refused, Refused::Struck { until: t + 100 });
+    assert!(refused.to_string().contains("refused until"), "{refused}");
+    // An honest seller is held.
+    desk.hold(&id, &header_of(&order(&honest, 2)), t, [4; 32])
+        .unwrap();
+    // The honest address from the struck key: refused (the strike is linked).
+    assert!(matches!(
+        desk.hold(&id, &header_of(&order(&honest, 3)), t, struck_key),
+        Err(Refused::Struck { .. })
+    ));
+    // A review is refused the same way, and says so.
+    assert!(matches!(
+        desk.review_only(&id, &header_of(&order(&struck, 4)), t, Some([9; 32])),
+        Err(Refused::Struck { .. })
+    ));
+    // Once the strike is past the window, the struck seller is held again.
+    desk.hold(&id, &header_of(&order(&struck, 5)), t + 100, [9; 32])
+        .unwrap();
+}

@@ -100,10 +100,13 @@ pub enum Reason {
     /// The offer named a referrer whose preimage does not hash to the
     /// order's `salt`.
     BadReferral,
+    /// The seller's address or key took a funded order and did not deliver
+    /// it, within the desk's strike window.
+    Struck,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 13] = [
+    pub const ALL: [Reason; 14] = [
         Self::Unauthenticated,
         Self::UnknownTask,
         Self::NotOpen,
@@ -117,6 +120,7 @@ impl Reason {
         Self::NotRecorded,
         Self::Outbid,
         Self::BadReferral,
+        Self::Struck,
     ];
     /// A short phrase for a page.
     pub fn describe(self) -> &'static str {
@@ -134,6 +138,7 @@ impl Reason {
             Self::NotRecorded => "could not be recorded, so not signed",
             Self::Outbid => "a lower offer won the window",
             Self::BadReferral => "referral does not match the order's salt",
+            Self::Struck => "seller struck for an undelivered funded order",
         }
     }
 }

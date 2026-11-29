@@ -213,6 +213,7 @@ impl Fake {
             .lock()
             .unwrap()
             .record(Entry::Signed {
+                seller_key: None,
                 task: task.id,
                 order: OrderRef {
                     digest,
@@ -683,6 +684,7 @@ fn only_settled_orders_use_up_a_task_and_old_journals_still_replay() {
     for (n, end) in [(1u8, "refunded"), (2, "lapsed"), (3, "settled")] {
         entries.extend(post(n));
         entries.push(Entry::Signed {
+            seller_key: None,
             task: [n; 32],
             order: order(n),
         });
@@ -1010,6 +1012,7 @@ fn a_journal_records_only_the_moves_of_the_diagram() {
         transaction: "0x".into(),
     };
     let signed = Entry::Signed {
+        seller_key: None,
         task: task.id,
         order: order(100),
     };
@@ -1059,6 +1062,7 @@ fn a_journal_records_only_the_moves_of_the_diagram() {
         Entry::Intent(task.clone()),
         posted.clone(),
         Entry::Signed {
+            seller_key: None,
             task: task.id,
             order: order(101)
         }
@@ -1166,6 +1170,7 @@ fn every_event_survives_its_own_json() {
             transaction: "0xabc".into(),
         },
         Entry::Signed {
+            seller_key: None,
             task: [1; 32],
             order,
         },
@@ -1629,6 +1634,7 @@ fn answer_and_fund(world: &Chain, journal: &Shared) -> Option<Hash> {
         .lock()
         .unwrap()
         .record(Entry::Signed {
+            seller_key: None,
             task: task.id,
             order: OrderRef {
                 digest,
@@ -2142,4 +2148,127 @@ fn a_withdrawal_is_refused_over_a_signed_order_or_a_strange_post() {
         });
         assert!(refused.is_err());
     }
+}
+
+/// `Strikes.Examples.night`, replayed through the journal: S0007's shape
+/// (signed, funded, refunded undelivered) strikes its seller and the key
+/// its offer came from, dated at the order's delivery deadline; a lapse and
+/// a settlement strike nobody. A `signed` line written before keys were
+/// journaled strikes the address only. Driven red by not recording strikes
+/// on a refund (`strikes` stayed empty).
+#[test]
+fn a_refund_strikes_its_seller_and_key_and_nothing_else_does() {
+    let opened = Entry::Opened(header()).to_json().to_string();
+    let replayed = |entries: &[Entry]| {
+        let mut text = opened.clone();
+        for entry in entries {
+            text.push('\n');
+            text.push_str(&entry.to_json().to_string());
+        }
+        replay(&text).unwrap()
+    };
+    let order = |n: u8, seller: u8| OrderRef {
+        digest: [n; 32],
+        amount: 100,
+        order: nucleus_proof_commerce::vault::Order {
+            buyer: [1; 20],
+            seller: [seller; 20],
+            asset: [3; 20],
+            amount: [0; 32],
+            verifier: [4; 20],
+            program: [5; 32],
+            policy_hash: [6; 32],
+            base: [0; 32],
+            fund_by: 10,
+            deliver_by: 1_795_919_785,
+            salt: [7; 32],
+            context: [8; 32],
+        },
+    };
+    let post = |n: u8| {
+        [
+            Entry::Intent(TaskRef {
+                id: [n; 32],
+                price: 100,
+                fund_by: 10,
+                deliver_by: 1_795_919_785,
+                salt: None,
+            }),
+            Entry::Posted {
+                task: [n; 32],
+                transaction: "0x".into(),
+            },
+        ]
+    };
+    // (digest, seller, key, how it ended): S0001's lapse, S0007's refund, an
+    // honest seller's settlement.
+    let mut entries = vec![];
+    for (n, seller, key, end) in [
+        (6u8, 3u8, 2u8, "lapsed"),
+        (78, 7, 5, "refunded"),
+        (11, 9, 4, "settled"),
+    ] {
+        entries.extend(post(n));
+        entries.push(Entry::Signed {
+            task: [n; 32],
+            order: order(n, seller),
+            seller_key: Some([key; 32]),
+        });
+        entries.push(match end {
+            "lapsed" => Entry::Lapsed {
+                digest: [n; 32],
+                block: 6,
+            },
+            "refunded" => Entry::Refunded {
+                digest: [n; 32],
+                block: 6,
+            },
+            _ => Entry::Settled {
+                digest: [n; 32],
+                paid: 100,
+                checked: true,
+                block: 6,
+            },
+        });
+        entries.push(Entry::Withdrawn {
+            task: [n; 32],
+            transaction: "0x".into(),
+            block: 7,
+            reason: Withdrawal::Closed,
+        });
+    }
+    let ledger = replayed(&entries);
+    assert_eq!(
+        ledger.strikes,
+        vec![crate::strikes::Strike {
+            seller: [7; 20],
+            key: Some([5; 32]),
+            due: 1_795_919_785,
+        }]
+    );
+    // The journal on qed-buyer was written before keys were: its `signed`
+    // line has no `sellerKey`, and the strike is against the address.
+    let mut old = post(78).to_vec();
+    let mut line = Entry::Signed {
+        task: [78; 32],
+        order: order(78, 7),
+        seller_key: None,
+    }
+    .to_json();
+    assert!(line.get("sellerKey").is_none());
+    line["note"] = serde_json::json!("written by an older desk");
+    let signed = Entry::from_json(&line).unwrap();
+    old.push(signed);
+    old.push(Entry::Refunded {
+        digest: [78; 32],
+        block: 6,
+    });
+    assert_eq!(
+        replayed(&old).strikes,
+        vec![crate::strikes::Strike {
+            seller: [7; 20],
+            key: None,
+            due: 1_795_919_785,
+        }]
+    );
 }

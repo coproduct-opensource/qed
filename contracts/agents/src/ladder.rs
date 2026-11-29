@@ -117,8 +117,19 @@ pub fn record_signature(journals: &[Shared], signed: &Signed) -> Result<(), Stri
                 amount,
                 order: signed.order.clone(),
             },
+            seller_key: signed.seller_key,
         })
         .map_err(|e| e.to_string())
+}
+
+/// Every strike the rows' journals hold (`Strikes.strikesOf` over the
+/// desk's journals): what the desk checks an offer's seller against.
+pub fn strikes_of(journals: &[Shared]) -> Vec<crate::strikes::Strike> {
+    journals
+        .iter()
+        .filter_map(|j| j.lock().ok().map(|j| j.ledger().strikes.clone()))
+        .flatten()
+        .collect()
 }
 
 /// One row of a desk.

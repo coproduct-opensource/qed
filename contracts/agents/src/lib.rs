@@ -37,6 +37,7 @@ pub mod relay;
 pub mod safe;
 pub mod seller;
 pub mod statement;
+pub mod strikes;
 pub mod support;
 pub mod sweep;
 pub mod tasks;

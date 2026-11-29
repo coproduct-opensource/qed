@@ -545,6 +545,17 @@ funding. When the order settles below the post's cap, the referrer is owed
 referrals refuses an offer that carries `extra.referral` as malformed;
 unreferred offers are unchanged on the wire.
 
+### Strikes
+
+If you fund an order and do not deliver it by its delivery deadline, the
+buyer refunds it, and that refund is a strike against your seller address
+and against the key your offer came from. A desk refuses offers from either
+for 30 days after the order's delivery deadline (`struck`, with the time the
+refusal ends; `NUCLEUS_STRIKE_LIMIT` and `NUCLEUS_STRIKE_WINDOW` on the
+buyer's side). A lapse (you never funded), a settlement and the buyer's own
+withdrawals never strike (`proofs/commerce/Strikes.lean`,
+`docs/rfcs/qed-seller-strikes-2026-11-29.md`).
+
 Measured on Base on 2026-11-13, in the first relayed trade (the authors' own
 buyer, and a new seller wallet that never held ETH): the relayer paid 579,567
 gas, 3,489,138,468,751 wei (0.0000035 ETH) including the L1 data fee, for

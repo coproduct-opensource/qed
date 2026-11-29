@@ -168,10 +168,14 @@ pub enum Entry {
         task: Hash,
         transaction: String,
     },
-    /// Written by the desk before the authorization leaves it.
+    /// Written by the desk before the authorization leaves it. `seller_key`:
+    /// the key the offer came from (`sellerKey`, since 2026-11-29; absent in
+    /// older journals), so a refund strikes the key as well as the address
+    /// (proofs/commerce/Strikes.lean).
     Signed {
         task: Hash,
         order: OrderRef,
+        seller_key: Option<Hash>,
     },
     Settled {
         digest: Hash,
@@ -307,6 +311,11 @@ pub struct Ledger {
     /// (`LadderPost.withdrawEnded`, 2026-11-29). Cleared by its withdrawal
     /// or by the next intent.
     pub ended: Option<Hash>,
+    /// Funded orders this journal saw refunded undelivered, with the seller
+    /// and key they strike (`Strikes.strikesOf`).
+    pub strikes: Vec<crate::strikes::Strike>,
+    /// Order digest → the key its offer came from, when journaled.
+    keys: Vec<(Hash, Hash)>,
     lines: usize,
 }
 
@@ -327,6 +336,8 @@ impl Ledger {
             owed: vec![],
             reopened: None,
             ended: None,
+            strikes: vec![],
+            keys: vec![],
             lines: 1,
         }
     }
@@ -378,11 +389,21 @@ impl Ledger {
             (Entry::Posted { .. }, _) => return Err("a post without its intent"),
             (Entry::Abandoned { task }, Some(Open::Intent(intent))) if *task == intent.id => None,
             (Entry::Abandoned { .. }, _) => return Err("only an intent is abandoned"),
-            (Entry::Signed { task, order }, Some(Open::Posted(posted))) if *task == posted.id => {
+            (
+                Entry::Signed {
+                    task,
+                    order,
+                    seller_key,
+                },
+                Some(Open::Posted(posted)),
+            ) if *task == posted.id => {
                 if order.amount > posted.price {
                     return Err("an order above the posted cap was signed for");
                 }
                 self.signed.push(order.digest);
+                if let Some(key) = seller_key {
+                    self.keys.push((order.digest, *key));
+                }
                 Some(Open::Signed(posted, order.clone()))
             }
             (Entry::Signed { .. }, _) => return Err("a signature for a task that is not posted"),
@@ -435,6 +456,17 @@ impl Ledger {
                 if *digest == order.digest =>
             {
                 self.refunded += 1;
+                // A funded order refunded undelivered: a strike against its
+                // seller and the key its offer came from (`Strikes.strikes`).
+                self.strikes.push(crate::strikes::Strike {
+                    seller: order.order.seller,
+                    key: self
+                        .keys
+                        .iter()
+                        .find(|(d, _)| *d == order.digest)
+                        .map(|(_, k)| *k),
+                    due: order.order.deliver_by,
+                });
                 self.ended = Some(task.id);
                 self.checkpoint = self.checkpoint.max(*block);
                 None
@@ -539,10 +571,20 @@ impl Entry {
             Self::Posted { task, transaction } => {
                 json!({"event": "posted", "task": hex(task), "transaction": transaction})
             }
-            Self::Signed { task, order } => json!({
-                "event": "signed", "task": hex(task), "digest": hex(&order.digest),
-                "amount": order.amount, "order": WireOrder::from_order(&order.order),
-            }),
+            Self::Signed {
+                task,
+                order,
+                seller_key,
+            } => {
+                let mut line = json!({
+                    "event": "signed", "task": hex(task), "digest": hex(&order.digest),
+                    "amount": order.amount, "order": WireOrder::from_order(&order.order),
+                });
+                if let Some(key) = seller_key {
+                    line["sellerKey"] = json!(hex(key));
+                }
+                line
+            }
             Self::Settled {
                 digest,
                 paid,
@@ -633,6 +675,10 @@ impl Entry {
                         digest: hash_of(&v["digest"])?,
                         amount: number(&v["amount"])?,
                         order: wire.to_order().map_err(|e| e.to_string())?,
+                    },
+                    seller_key: match v.get("sellerKey") {
+                        Some(k) => Some(hash_of(k)?),
+                        None => None,
                     },
                 }
             }
@@ -2301,6 +2347,18 @@ impl Hub {
             );
             Ok(())
         }));
+        // A seller whose funded order one of these journals saw refunded is
+        // refused for the strike window (proofs/commerce/Strikes.lean).
+        let rule = crate::strikes::rule_from_environment()?;
+        println!(
+            "bounty: a seller with {} strike(s) dated within {} s is refused",
+            rule.limit, rule.window
+        );
+        let for_strikes = journals.to_vec();
+        desk.check_strikes(
+            rule,
+            Box::new(move || crate::ladder::strikes_of(&for_strikes)),
+        );
         // The authors' wallets come from `ours.txt` beside the journal;
         // without it every seller is outside.
         let ours_path = record_beside.with_file_name("ours.txt");

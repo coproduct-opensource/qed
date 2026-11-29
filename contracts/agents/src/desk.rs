@@ -85,6 +85,10 @@ pub enum Refused {
     /// The offer's referral is malformed or does not open its order's salt
     /// (`referral::split`, `referral::opens`).
     BadReferral,
+    /// The seller's address or key took a funded order and did not deliver,
+    /// within the strike window (proofs/commerce/Strikes.lean). Refused
+    /// until `until`, in unix seconds.
+    Struck { until: u64 },
 }
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,6 +106,10 @@ impl std::fmt::Display for Refused {
                 "another offer was signed for at the window's close: a lower amount, or an equal one that arrived first"
             ),
             Self::BadReferral => write!(f, "the offer's referral does not open its order's salt"),
+            Self::Struck { until } => write!(
+                f,
+                "this seller's address or key took a funded order and did not deliver it; its offers are refused until {until} (unix seconds)"
+            ),
         }
     }
 }
@@ -116,6 +124,7 @@ impl Refused {
             Self::NotRecorded => Reason::NotRecorded,
             Self::Outbid => Reason::Outbid,
             Self::BadReferral => Reason::BadReferral,
+            Self::Struck { .. } => Reason::Struck,
             Self::Offer(error) => match error {
                 OfferError::Wire(_) | OfferError::NoSingleOffer => Reason::Malformed,
                 OfferError::Vault(_) => Reason::Inadmissible,
@@ -132,6 +141,7 @@ impl Refused {
             Self::Unknown => 404,
             Self::NotOpen | Self::NotRecorded | Self::Outbid => 409,
             Self::Offer(_) | Self::LateFunding | Self::BadReferral => 422,
+            Self::Struck { .. } => 403,
         }
     }
 }
@@ -276,6 +286,7 @@ impl Posted {
                 payment,
                 policy: self.policy,
                 referral,
+                seller_key: None,
             }),
             Err(_) => Err(Box::new(self)),
         }
@@ -310,6 +321,9 @@ pub struct Signed {
     /// it, checked at review (`referral::referral_salt`); `None`:
     /// unreferred.
     pub referral: Option<(Address, Hash)>,
+    /// The key the offer came from, as its DPoP proof bound it; journaled
+    /// with the order so that a refund strikes it (proofs/commerce/Strikes.lean).
+    pub seller_key: Option<Hash>,
 }
 
 /// How a signed order ended, as the buyer read it from the chain.
@@ -356,6 +370,16 @@ pub struct Desk {
     /// What each held offer got at its window's close, by task ID and
     /// ticket, with the key of the seller that made it.
     answers: HashMap<(String, Hash), (Hash, Answered)>,
+    /// The strike rule and where the strikes are read from (the journals);
+    /// `None`: no seller is refused for strikes.
+    strikes: Option<Strikes>,
+}
+
+/// What `check_strikes` installs.
+type StrikeSource = Box<dyn Fn() -> Vec<crate::strikes::Strike> + Send>;
+struct Strikes {
+    rule: crate::strikes::Rule,
+    source: StrikeSource,
 }
 
 /// One offer held in a window (`Window.Offer`).
@@ -454,6 +478,23 @@ impl Desk {
             window: None,
             windows: HashMap::new(),
             answers: HashMap::new(),
+            strikes: None,
+        }
+    }
+    /// Refuse, at review, an offer whose seller address or key has `rule`'s
+    /// strikes in the strikes `source` reads (proofs/commerce/Strikes.lean),
+    /// before a window holds it.
+    pub fn check_strikes(&mut self, rule: crate::strikes::Rule, source: StrikeSource) {
+        self.strikes = Some(Strikes { rule, source });
+    }
+    /// `Strikes.refused`, as a refusal.
+    fn struck(&self, seller: &Address, key: Option<&Hash>, now: u64) -> Result<(), Refused> {
+        let Some(s) = self.strikes.as_ref() else {
+            return Ok(());
+        };
+        match crate::strikes::refused(&s.rule, &(s.source)(), seller, key, now) {
+            Some(until) => Err(Refused::Struck { until }),
+            None => Ok(()),
         }
     }
     /// Collect offers for `seconds` after a post's first offer that passes
@@ -524,7 +565,13 @@ impl Desk {
     /// Review a seller's offer exactly as `offer` would, and stop there:
     /// nothing is signed and the post stays open. Returns the digest of the
     /// order that would have been signed for.
-    pub fn review_only(&self, id: &str, header: &str, now: u64) -> Result<Hash, Refused> {
+    pub fn review_only(
+        &self,
+        id: &str,
+        header: &str,
+        now: u64,
+        seller_key: Option<Hash>,
+    ) -> Result<Hash, Refused> {
         let Some(state) = self.tasks.get(id) else {
             return Err(Refused::Unknown);
         };
@@ -539,12 +586,19 @@ impl Desk {
             now,
             &self.bases,
         )?;
+        self.struck(&offered.order().seller, seller_key.as_ref(), now)?;
         Ok(vault::digest(&self.deployment, offered.order()))
     }
 
     /// A seller's offer for a task: review it, and sign for the first that
     /// passes. Returns the `PAYMENT-SIGNATURE` value.
-    pub fn offer(&mut self, id: &str, header: &str, now: u64) -> Result<String, Refused> {
+    pub fn offer(
+        &mut self,
+        id: &str,
+        header: &str,
+        now: u64,
+        seller_key: Option<Hash>,
+    ) -> Result<String, Refused> {
         let Some(state) = self.tasks.get(id) else {
             return Err(Refused::Unknown);
         };
@@ -559,12 +613,18 @@ impl Desk {
             now,
             &self.bases,
         )?;
-        self.release(id, offered)
+        self.struck(&offered.order().seller, seller_key.as_ref(), now)?;
+        self.release(id, offered, seller_key)
     }
 
-    /// Sign for a reviewed offer and record it before returning the
-    /// `PAYMENT-SIGNATURE` value.
-    fn release(&mut self, id: &str, offered: Offered) -> Result<String, Refused> {
+    /// Sign for a reviewed offer and record it, with the key it came from,
+    /// before returning the `PAYMENT-SIGNATURE` value.
+    fn release(
+        &mut self,
+        id: &str,
+        offered: Offered,
+        seller_key: Option<Hash>,
+    ) -> Result<String, Refused> {
         let Some(state) = self.tasks.get_mut(id) else {
             return Err(Refused::Unknown);
         };
@@ -577,7 +637,8 @@ impl Desk {
             return Err(Refused::NotOpen);
         };
         match posted.sign(offered, &self.deployment, &self.wallet) {
-            Ok(signed) => {
+            Ok(mut signed) => {
+                signed.seller_key = seller_key;
                 // Durable before released: an authorization nobody recorded
                 // is one no budget can account for. On failure the post stays
                 // closed and the signature is dropped here.
@@ -628,6 +689,8 @@ impl Desk {
             now,
             &self.bases,
         )?;
+        // A struck seller never enters the window (`Strikes.toWindow`).
+        self.struck(&offered.order().seller, Some(&seller_key), now)?;
         let ticket = vault::digest(&self.deployment, offered.order());
         let amount = offered.order().amount;
         let win = self.windows.entry(id.to_owned()).or_insert_with(|| Window {
@@ -701,7 +764,7 @@ impl Desk {
         let winner = pick(&amounts);
         for (i, (h, offered)) in passing.into_iter().enumerate() {
             if Some(i) == winner {
-                let result = self.release(id, offered);
+                let result = self.release(id, offered, Some(h.seller_key));
                 if result.is_ok() {
                     println!(
                         "buyer: window for task {id} closed at {now}; signed for order {}, the least of {} offers that passed review again",
@@ -874,7 +937,7 @@ impl Desk {
         let result = match route {
             // A review asks what an offer would get and commits the buyer to
             // nothing: no signature is made and the post stays open.
-            Route::Review => self.review_only(&id, &header, now).map(|digest| {
+            Route::Review => self.review_only(&id, &header, now, Some(seller)).map(|digest| {
                 println!(
                     "buyer: reviewed, without signing, an offer for task {id} from the key {} at node {}: order {} would be signed for",
                     hex(&seller),
@@ -911,7 +974,7 @@ impl Desk {
                     }
                 };
             }
-            Route::Offer => self.offer(&id, &header, now).map(|payment| {
+            Route::Offer => self.offer(&id, &header, now, Some(seller)).map(|payment| {
                 println!(
                     "buyer: signed for task {id}; offer came from the key {} at node {}",
                     hex(&seller),
