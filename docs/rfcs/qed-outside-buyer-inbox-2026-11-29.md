@@ -1,0 +1,123 @@
+# QED: an outside buyer posts, through a hosted inbox
+
+2026-11-29. Model: `proofs/commerce/Inbox.lean` (this change). It builds on
+`Window.lean` (imported), `Savings.lean` (the referral salt) and the
+contracts as deployed. No service and no page exists yet; this document is
+the plan they will be built to.
+
+## Why
+
+The market index has never seen a poster or a buyer that is not one of ours
+(`market-parties`, 2026-11-29: 26 posts and 13 funded orders, every poster
+and buyer on our roster). A saving needs a buyer whose cap is what it would
+pay anyway, and sellers who compete under it. Today posting a task needs our
+command-line desk, a funded Base wallet and an iroh node that stays up to
+answer offers. The smallest version that lets someone else post removes the
+last two requirements without giving us their key or their money.
+
+## What the contracts already fix
+
+* **The poster is the sender.** `NucleusBoard.post` sets
+  `posterOf[id] = msg.sender`, and only that address may `withdraw`
+  (`contracts/board/src/NucleusBoard.sol:67-85`). When the buyer sends `post`
+  from its own wallet, the post is the buyer's, not ours.
+* **Only the buyer's signature over the exact order funds it.**
+  `NucleusVault3.fund` passes the buyer's EIP-3009 receive authorization to
+  the token: to the vault, for the exact amount, valid through the order's
+  `fundBy`, with the order's digest as nonce
+  (`contracts/vault/src/NucleusVault3.sol:228-283`). The vault judges no
+  signature; the token does. An inbox that holds no key cannot fund, change
+  the amount, or redirect the deposit.
+* **The contact is separate from the key.** A post carries `buyerNode` and
+  `buyerAddress` (where sellers send offers) and `buyerKeyBinding` (which key
+  orders are bound to). The inbox can be the contact while the binding stays
+  the buyer's.
+
+## The flow
+
+1. **Statement.** The buyer picks an open row from the catalogue, or uploads
+   a Lean statement, which the existing statement build checks (it builds,
+   only the permitted axioms, its SHA-256, BLAKE3 and size). The buyer sets
+   the cap, the funding deadline and the delivery deadline.
+2. **Wallet.** The page connects the buyer's wallet (EIP-1193) and checks
+   that its USDC covers the cap and its ether covers the `post` gas.
+3. **Post.** The buyer's wallet sends `post`. The buyer pays the gas (owner
+   decision, 2026-11-28: buyers pay their own). `buyerNode` is the inbox.
+4. **Window.** The inbox receives offers over iroh, reviews each with the
+   desk's `review_only`, and runs `Window.lean`'s rule: the window opens at
+   the first offer that passes review, closes `W` later or at the post's
+   funding deadline, and the winner is the least amount that still passes
+   review at the close, ties to the earliest.
+5. **Signature.** The inbox notifies the buyer (web push). At
+   `/desk/<task>` the buyer sees the winner and its review evidence, and
+   signs the order and its EIP-3009 authorization in the wallet. The inbox
+   relays that signature to the seller, who funds and delivers as today.
+6. **Refund.** After the delivery deadline an undelivered order shows a
+   refund action; only the buyer can send it.
+
+A referral link on `/post` carries `(referrer, nonce)`. The seller binds it
+into the order's salt as today (`keccak("NucleusReferralV1" ‖ referrer ‖
+nonce)`), and the 30 % referrer share of any saving follows
+(`Savings.referral_bound_before_funding`). The people who bring buyers are
+paid from measured savings.
+
+## What `Inbox.lean` proves
+
+Per post, with the window exactly the desk's (`Inbox.win_reach`: the inbox's
+window state is `Window.run` of its events):
+
+| theorem | what it says |
+|---|---|
+| `inbox_never_signs` | everything relayed is a signature the buyer sent |
+| `relays_only_the_window_winner` | the relayed digest is the window's winner (with `Window.signs_min`'s conclusion), and its signer is the post's poster |
+| `one_relay_per_post` | at most one relay |
+| `no_relay_after_fundBy` | a relay leaves at least `lead` seconds before the order's funding deadline |
+| `expired_never_relays` | once the winner can no longer be funded in time, no step relays |
+| `no_sign_request_before_close` | a winner exists only after the window closed (`Window.no_sign_before_close`) |
+| `stale_signature_refused` | a signature over any other order, including one from a window that was discarded, is never relayed |
+| `referral_survives_relay` | the relayed salt is the one the winner's digest commits to, so a bound referral reaches the seller unchanged |
+
+Mutants, each refuted by `decide` (`Inbox.Examples`): the inbox relays a
+signature of its own making (I1), any signer (I2), any digest (I3), a second
+relay (I4), a relay too late to fund (I5), a relay with the inbox's own salt
+(I6). Examples: one offer; two offers, the lower relayed and the signature
+over the dearer refused; an early signature refused; a late signature
+expires; a wrong signer refused; a superseded window's signature refused; a
+second signature not relayed; a referral relayed unchanged.
+
+What the model takes as given: review (`review_only`) is a predicate on
+offers, as in `Window.lean`; the digest determines the salt (the vault's
+digest is over the whole order, salt included), modelled as `Ctx.saltOf`;
+the signer is recovered from the signature, outside the model.
+
+## The inbox's own boundary
+
+The inbox API is a boundary under the DPoP mandate. The buyer's browser
+holds a non-exportable DPoP key; sign-in is a wallet signature over a
+challenge that names that key's thumbprint, so the session is bound to both
+the wallet and the DPoP key. Every request carries a fresh DPoP proof
+(method, URI, freshness, replay). A copied session confers nothing. The
+inbox's authority is narrow by construction: it can hold offers and relay a
+signature the buyer made; it cannot sign, fund, withdraw or refund.
+
+## Not in v0
+
+* Buyers without a crypto wallet, and card payment.
+* Buyers who are not online when the window closes: push and a longer
+  window mitigate it; an order that expires unsigned costs nothing.
+* Legal review of operating the venue. v0 holds no funds and no keys, but
+  the review is still needed before it is offered to the public.
+* **A prerequisite, not an exclusion:** the per-seller strike limit for
+  funding and not delivering. On 2026-11-28 a seller funded S0007's order at
+  23:46:26 UTC and never delivered; the buyer's 30 USDC was held until the
+  refund after 02:36:25. Outside buyers face the same; the limit lands
+  before or with the inbox.
+
+## Order of work
+
+1. `Inbox.lean` (this change).
+2. The inbox service in Rust, its golden tests replaying `Inbox.Examples`,
+   and fake-chain tests that reuse the desk's.
+3. `/post` and `/desk/<task>` on the site (browser code for the wallet).
+4. A live test: a post from a fresh wallet that is not on the roster; the
+   parties index then shows the first outside poster.
