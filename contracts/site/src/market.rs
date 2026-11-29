@@ -1170,6 +1170,8 @@ pub fn shown_posters(index: &Index) -> BTreeSet<String> {
 pub mod parties;
 #[path = "market/prefetch.rs"]
 pub mod prefetch;
+#[path = "market/prices.rs"]
+pub mod prices;
 #[path = "market/promotion.rs"]
 pub mod promotion;
 #[path = "market/savings.rs"]
