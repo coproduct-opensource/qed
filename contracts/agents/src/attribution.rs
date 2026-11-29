@@ -68,6 +68,9 @@ pub struct Library {
     /// artifacts it names, from `artifacts/<keccak>.bin`.
     pub published: Vec<Value>,
     pub artifacts: Vec<(String, Vec<u8>)>,
+    /// The private author identities (`NUCLEUS_SAVINGS_IDENTITIES`): which
+    /// payees count as one author. Empty when the variable is unset.
+    pub identities: Vec<walk::identities::Group>,
 }
 
 impl Library {
@@ -76,7 +79,9 @@ impl Library {
         let Ok(dir) = std::env::var(LIBRARY_VARIABLE) else {
             return Ok(None);
         };
-        Self::read(&PathBuf::from(dir)).map(Some)
+        let mut library = Self::read(&PathBuf::from(dir))?;
+        library.identities = walk::identities::from_environment()?;
+        Ok(Some(library))
     }
     pub fn read(dir: &std::path::Path) -> Res<Self> {
         let policies: serde_json::Map<String, Value> =
@@ -108,6 +113,7 @@ impl Library {
             statements,
             published,
             artifacts,
+            identities: Vec::new(),
         })
     }
     /// Each published proof file's keys, with the block it was public from.
@@ -155,6 +161,8 @@ pub struct Read {
     pub log_index: u64,
     pub payee_key: Hash,
     pub seller: Address,
+    /// The order's asset (zero when the calldata could not be read).
+    pub asset: Address,
     /// The paying buyer as a payee (its address and the order's asset).
     pub buyer_key: Option<Hash>,
     pub policy_hash: Hash,
@@ -225,6 +233,7 @@ pub fn read_settlements(
                     payee_key: key(&seller),
                     buyer_key: Some(key(&buyer)),
                     seller,
+                    asset,
                     policy_hash,
                     artifact: Some(artifact),
                 });
@@ -236,6 +245,7 @@ pub fn read_settlements(
                 payee_key: [0; 32],
                 buyer_key: None,
                 seller: [0; 20],
+                asset: [0; 20],
                 policy_hash: [0; 32],
                 artifact: None,
             }),
@@ -276,15 +286,38 @@ pub fn attribute(settled: &[Read], library: &Library, order: &Hash) -> Option<At
         })
         .collect();
     let at = settled.iter().position(|s| s.order == *order)?;
-    let (_, result) = walk::attribute_all(&input, &library.public(), &library.published_keys())
-        .into_iter()
-        .nth(at)?;
+    // Author identities, by payee key for each asset settled in
+    // (`Savings.whoOf`): a merged wallet's key maps to its identity's.
+    let mut assets: Vec<Address> = settled.iter().map(|s| s.asset).collect();
+    assets.sort_unstable();
+    assets.dedup();
+    let payee = |w: &Address, a: &Address| keccak(&[w.as_slice(), a.as_slice()].concat());
+    let who = walk::identities::pairs(&library.identities, &assets, payee);
+    let (_, result) =
+        walk::attribute_all(&input, &library.public(), &library.published_keys(), &who)
+            .into_iter()
+            .nth(at)?;
     let Attributed::Authors(keys) = result else {
         return None;
     };
+    // Each author's address, to pay: a seller's own, or an identity's.
+    let address_of = |k: &Hash| -> Option<Address> {
+        settled
+            .iter()
+            .find(|s| s.payee_key == *k)
+            .map(|s| s.seller)
+            .or_else(|| {
+                library.identities.iter().find_map(|g| {
+                    assets
+                        .iter()
+                        .any(|a| payee(&g.identity, a) == *k)
+                        .then_some(g.identity)
+                })
+            })
+    };
     let authors = keys
         .iter()
-        .map(|k| settled.iter().find(|s| s.payee_key == *k).map(|s| s.seller))
+        .map(address_of)
         .collect::<Option<Vec<Address>>>()?;
     let excluded = declared.get(at)?.as_ref()?.excluded_names();
     Some(Attributed1 {
@@ -315,6 +348,7 @@ mod tests {
             payee_key: keccak(&[[seller; 20], [0x33; 20]].concat()),
             buyer_key: Some(keccak(&[[0xbb; 20], [0x33; 20]].concat())),
             seller: [seller; 20],
+            asset: [0x33; 20],
             policy_hash: unhex(POLICY).unwrap().try_into().unwrap(),
             artifact: Some(ARTIFACT.to_vec()),
         }
@@ -341,6 +375,38 @@ mod tests {
         let mut gap = settled.clone();
         gap[0].artifact = None;
         assert_eq!(attribute(&gap, &library, &[2; 32]), None);
+    }
+
+    /// The owner's wallets are one author (`Savings.identity_paid_once`): with
+    /// A merged into identity C, B owes C, by payee key to publish and by
+    /// address to pay, though C never settled anything. With B, the seller,
+    /// merged into A, B is its own author and owes no one.
+    #[test]
+    fn merged_wallets_are_paid_as_their_identity() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/input");
+        let mut library = Library::read(&dir).unwrap();
+        library.published.clear();
+        let settled = vec![read(1, 0xa1), read(2, 0xb1)];
+        library.identities = vec![walk::identities::Group {
+            identity: [0xc1; 20],
+            wallets: vec![[0xa1; 20]],
+        }];
+        let b = attribute(&settled, &library, &[2; 32]).unwrap();
+        assert_eq!(b.authors, vec![[0xc1; 20]]);
+        assert_eq!(
+            b.published.authors,
+            vec![hex(&keccak(&[[0xc1; 20], [0x33; 20]].concat()))]
+        );
+        library.identities = vec![walk::identities::Group {
+            identity: [0xa1; 20],
+            wallets: vec![[0xb1; 20]],
+        }];
+        assert!(
+            attribute(&settled, &library, &[2; 32])
+                .unwrap()
+                .authors
+                .is_empty()
+        );
     }
 }
 
@@ -387,6 +453,9 @@ mod agreement {
                 payee_key: word(&funded["payeeKey"]).unwrap(),
                 buyer_key,
                 seller: [0; 20],
+                asset: address(&funded["asset"])
+                    .and_then(|a| a.try_into().ok())
+                    .unwrap_or([0; 20]),
                 policy_hash: word(&funded["terms"]["policyHash"]).unwrap_or([0; 32]),
                 artifact: fs::read(dir.join("artifacts").join(format!("{k}.bin"))).ok(),
             });
@@ -412,20 +481,14 @@ mod agreement {
             }
             (unknown, first, nobody)
         };
-        assert_eq!(tally(&library), (2, 9, 0));
-        library.published = vec![json!({
-            "artifact": "ec7444f56a0c81b741210d072b10c80a412c09873041b1c83cbad35d09b869a8",
-            "policy": "0x91370b722911e754ab3a6673a697d1275ff6ad9fee7ec865ddac1d12757d625e",
-            "fromBlock": 57_024_789u64,
-        })];
-        library.artifacts = vec![(
-            "ec7444f56a0c81b741210d072b10c80a412c09873041b1c83cbad35d09b869a8".into(),
-            fs::read(dir.join(
-                "artifacts/ec7444f56a0c81b741210d072b10c80a412c09873041b1c83cbad35d09b869a8.bin",
-            ))
-            .unwrap(),
-        )];
+        // `input/published.json` holds the bounty proof, public from block
+        // 56,757,902, before its first carrier settled (57,024,790): no one
+        // is credited with it.
+        assert_eq!(library.published.len(), 1);
         assert_eq!(tally(&library), (2, 0, 9));
+        // Without the entry, its first carrier is credited by every later one.
+        library.published.clear();
+        assert_eq!(tally(&library), (2, 9, 0));
     }
 
     #[test]

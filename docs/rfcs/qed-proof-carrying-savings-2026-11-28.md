@@ -358,3 +358,70 @@ takes a block-timestamp read, which this change did not make. The entry in
 the table above is the test's assumption, not a measured block. The real
 `published.json` entry, with the first block whose timestamp is at or
 after that commit, is the authors' to write.
+
+## One author, several wallets (owner decision 2026-11-29)
+
+The owner's wallets count as one author. Rule (b) above compared payees, so
+an owner with several wallets could take several author shares, and could be
+credited by one of its own wallets selling or buying. Now both sides compare
+**author identities**:
+
+- **The map.** A private file, `qed-author-identities/1`, lists each
+  identity's address and the wallets that count as it. The desk and the site
+  read it from the path in `NUCLEUS_SAVINGS_IDENTITIES`. It names unpublished
+  wallets, so it is never committed: the reader refuses a file inside a git
+  work tree or one readable by anyone but its owner
+  (`qed_savings::walk::identities::unfit`). A payee in no group is its own
+  identity, and with the variable unset nothing changes.
+- **The model (`Savings.lean`).**
+  - `whoOf` maps a payee to its identity, and `authorsOf` lists identities.
+  - The seller's and the buyer's identities are excluded (`no_self_credit`,
+    restated).
+  - `one_share_per_identity`: a record lists each identity once.
+  - `identity_paid_once`: whatever wallets map to an identity, it is paid at
+    most one `perAuthor`.
+  - `per_author_antitone`: fewer authors never lowers anyone's share, so
+    merging leaves every other author at least what it had.
+  - Mutant S15 (`identity := false`, per wallet): the owner's two wallets
+    take two of three shares (2 USDC of a 3 USDC pool) where the identity
+    takes one of two (1.5), and the other author drops from 1.5 to 1.
+- **Payout.** The desk pays an identity's share to the identity's address,
+  by payee key for the order's asset, even when that address never settled
+  anything.
+- **Check.** The site recomputes the desk's published attribution with the
+  same map when it holds it. Without it, a merged attribution reads as a
+  mismatch, which is the honest result for a reader who cannot see the map.
+  An outside reader cannot recompute the merge: the map is exactly what
+  links the owner's wallets. A refused map file makes every check say so,
+  rather than checking as if nothing were merged.
+- **The owner buying.** When the paying buyer is one of the owner's
+  wallets, none of the owner's wallets is an author of that settlement
+  (`owner_buying_pays_owner_nothing`). Today every buyer is the owner's, so
+  the owner's own lemmas earn nothing until someone else buys.
+
+**Corrected assumption.** The brief said merging "never increases the total
+paid". It can, by rounding: a 10-unit pool over three authors pays 9, over
+two it pays 10 (`merging_can_raise_the_pool_paid`). What merging never does
+is pay one identity twice or lower another author's share; the split's total
+is the saving either way (`split_exact`).
+
+**A model slip the examples caught.** The first version of `step` did not
+carry `who` forward, so the map was lost after the first event and the
+two-wallet example still listed both wallets. The `decide` examples failed
+until `step` kept `who`.
+
+### `published.json`, measured
+
+`contracts/site/input/published.json` lists the bounty proof
+(`ec7444…`, policy `0x91370b…`) as public from block **56,757,902**:
+
+- The artifact entered the public repository in commit `53d6f1d`, author and
+  committer time 1794541956 (2026-11-13 03:52:36Z).
+- The first Base block with a timestamp at or after it is 56,757,902
+  (1794541956); block 56,757,901 is 1794541955. Bisected over
+  `eth_getBlockByNumber` on 2026-11-29.
+- An earlier note gave 56,757,722, which is the block at 1794541920, 36
+  seconds before this commit. Which commit that time came from was not
+  recorded. Both blocks are before the first carrier's settlement
+  (57,024,790), so the attribution is the same either way: the nine later
+  settlements credit no one (`the_desk_and_the_site_agree_on_the_base_fixture`).

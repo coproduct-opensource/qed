@@ -114,11 +114,13 @@ fn a_public_declaration_is_credited_to_no_one() {
         &[settled(1, [0xa1; 20]), settled(2, [0xb1; 20])],
         &public,
         &[],
+        &[],
     );
     assert_eq!(out[1].1, Attributed::Authors(vec![]));
     let open = attribute_all(
         &[settled(1, [0xa1; 20]), settled(2, [0xb1; 20])],
         &HashSet::new(),
+        &[],
         &[],
     );
     assert_eq!(open[1].1, Attributed::Authors(vec![[0xa1; 20]]));
@@ -128,14 +130,49 @@ fn a_public_declaration_is_credited_to_no_one() {
         &[settled(1, [0xa1; 20]), settled(2, [0xb1; 20])],
         &HashSet::new(),
         &[(5, public.clone())],
+        &[],
     );
     assert_eq!(early[1].1, Attributed::Authors(vec![]));
     let late = attribute_all(
         &[settled(1, [0xa1; 20]), settled(2, [0xb1; 20])],
         &HashSet::new(),
         &[(15, public.clone())],
+        &[],
     );
     assert_eq!(late[1].1, Attributed::Authors(vec![[0xa1; 20]]));
+}
+
+/// The owner's wallets are one author (`Savings.identity_paid_once`,
+/// `no_self_credit`), on the bounty proof: A carries it first, B second.
+/// With A mapped to identity C, B owes C. With B mapped to A, the seller is
+/// its own author and owes no one. With the buyer mapped to A, the paying
+/// buyer is the author and is owed nothing.
+#[test]
+fn one_identity_on_the_bounty_proof() {
+    let d = declarations(&policy(BOUNTY), BOUNTY, BOUNTY_ARTIFACT).unwrap();
+    let settled = |order: u8, payee: [u8; 20]| Settled {
+        order: [order; 32],
+        block: u64::from(order) * 10,
+        payee,
+        buyer: Some([0xbb; 20]),
+        declarations: Some(d.clone()),
+    };
+    let two = [settled(1, [0xa1; 20]), settled(2, [0xb1; 20])];
+    let run =
+        |who: &[([u8; 20], [u8; 20])]| attribute_all(&two, &HashSet::new(), &[], who)[1].1.clone();
+    assert_eq!(
+        run(&[([0xa1; 20], [0xc1; 20])]),
+        Attributed::Authors(vec![[0xc1; 20]])
+    );
+    assert_eq!(
+        run(&[([0xb1; 20], [0xa1; 20])]),
+        Attributed::Authors(vec![])
+    );
+    assert_eq!(
+        run(&[([0xbb; 20], [0xa1; 20])]),
+        Attributed::Authors(vec![])
+    );
+    assert_eq!(run(&[]), Attributed::Authors(vec![[0xa1; 20]]));
 }
 
 const ON_BASE: &[u8] =

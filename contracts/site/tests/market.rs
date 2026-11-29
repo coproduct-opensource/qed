@@ -626,6 +626,7 @@ fn a_tampered_published_attribution_is_flagged() {
         policies: &h.policies,
         statements: &h.statements,
         published: &[],
+        identities: &[],
     };
     let settled = settlements(&index, &lib);
     let read: Vec<_> = settled
@@ -634,7 +635,7 @@ fn a_tampered_published_attribution_is_flagged() {
         .collect();
     assert!(!read.is_empty(), "no settled artifact is held");
     let recomputed =
-        qed_savings::walk::attribute_all(&settled, &lib.public(), &lib.published_keys());
+        qed_savings::walk::attribute_all(&settled, &lib.public(), &lib.published_keys(), &[]);
     // Publish exactly what the walk gives, for every order it attributes.
     let honest: Vec<qed_deliveries::Attribution> = recomputed
         .iter()
@@ -714,9 +715,10 @@ fn on_base_a_proof_published_before_its_first_settlement_earns_no_one_a_share() 
             policies: &h.policies,
             statements: &h.statements,
             published,
+            identities: &[],
         };
         let s = settlements(&index, &lib);
-        attribute_all(&s, &lib.public(), &lib.published_keys())
+        attribute_all(&s, &lib.public(), &lib.published_keys(), &[])
     };
     let open = tally(&[]);
     assert_eq!(open.len(), 11);

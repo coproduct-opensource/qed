@@ -791,11 +791,31 @@ pub fn attribution_checks(
     let crate::status::Deliveries::Read(summary) = crate::status::deliveries(st, snap) else {
         return vec![];
     };
+    // A refused identity file (inside a work tree, or readable by others)
+    // recomputes nothing: every attribution says why, rather than being
+    // checked as if no wallets were merged.
+    let identities = match qed_savings::walk::identities::from_environment() {
+        Ok(g) => g,
+        Err(why) => {
+            return summary
+                .attributions
+                .iter()
+                .map(|a| {
+                    let why = format!("author identities refused: {why}");
+                    (
+                        a.order.to_ascii_lowercase(),
+                        super::savings::Check::NotRecomputed(why),
+                    )
+                })
+                .collect();
+        }
+    };
     let lib = super::savings::Library {
         artifacts: &known.artifacts_held,
         policies: &known.policies_held,
         statements: &known.statements_held,
         published: &known.published_held,
+        identities: &identities,
     };
     super::savings::check(index, &lib, &summary.attributions)
 }

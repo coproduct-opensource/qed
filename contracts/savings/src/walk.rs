@@ -20,6 +20,7 @@
 //!   would be credited with them;
 //! - every key that appeared on the statement side of a statement read.
 pub mod export;
+pub mod identities;
 
 use crate::{Rule, authors_of, extend};
 use nucleus_proof_acceptance::{Policy, accept};
@@ -173,6 +174,9 @@ pub struct Provenance<P> {
     /// Keys of published proof files public by now: introduced by no one
     /// (`Savings.newProv`), though an earlier introducer keeps its credit.
     pub published: HashSet<Key>,
+    /// Author identities, payee → identity (`Savings.St.who`): private to
+    /// the desk or site that holds them; empty, every payee is its own.
+    pub who: Vec<(P, P)>,
 }
 
 impl<P> Default for Provenance<P> {
@@ -181,6 +185,7 @@ impl<P> Default for Provenance<P> {
             first: Vec::new(),
             statements: HashSet::new(),
             published: HashSet::new(),
+            who: Vec::new(),
         }
     }
 }
@@ -193,6 +198,7 @@ impl<P: PartialEq + Clone> Provenance<P> {
             first: Vec::new(),
             statements: public,
             published: HashSet::new(),
+            who: Vec::new(),
         }
     }
     /// One settlement by `seller`, paid for by `buyer`, with these
@@ -219,9 +225,9 @@ impl<P: PartialEq + Clone> Provenance<P> {
         let authors = if library_size() == 0 {
             Vec::new()
         } else {
-            authors_of(&Rule::MODEL, &first, &decls, &seller)
+            authors_of(&Rule::MODEL, &first, &decls, &seller, &self.who)
                 .into_iter()
-                .filter(|a| a != buyer)
+                .filter(|a| *a != crate::who_of(&Rule::MODEL, &self.who, buyer))
                 .collect()
         };
         let introduced: Vec<Key> = decls
@@ -270,8 +276,10 @@ pub fn attribute_all<P: PartialEq + Clone>(
     settled: &[Settled<P>],
     public: &HashSet<Key>,
     published: &[(u64, HashSet<Key>)],
+    who: &[(P, P)],
 ) -> Vec<(Hash, Attributed<P>)> {
     let mut index = Provenance::with_public(public.clone());
+    index.who = who.to_vec();
     let mut missing: Option<Hash> = None;
     let mut out = Vec::with_capacity(settled.len());
     for s in settled {

@@ -63,6 +63,9 @@ pub struct State {
     pub refs: Vec<(Word, Option<String>)>,
     pub prov: Vec<(Word, Word)>,
     pub records: Vec<Record>,
+    /// Author identities, payee key → identity key (`Savings.St.who`).
+    /// Empty in `decide`: the published view holds no private map.
+    pub who: Vec<(Word, Word)>,
 }
 
 impl State {
@@ -93,7 +96,7 @@ impl State {
             x.referral.clone()
         };
         let authors = if r.from_artifact {
-            authors_of(r, &self.prov, &x.decls, &o.payee)
+            authors_of(r, &self.prov, &x.decls, &o.payee, &self.who)
         } else {
             x.claimed.clone()
         };
@@ -224,6 +227,9 @@ pub struct Library<'a> {
     pub statements: &'a [(String, Vec<u8>)],
     /// `published.json`'s entries: proof files public from a block.
     pub published: &'a [serde_json::Value],
+    /// The private author identities (`NUCLEUS_SAVINGS_IDENTITIES`), empty
+    /// when unset: which payees count as one author (`Savings.whoOf`).
+    pub identities: &'a [qed_savings::walk::identities::Group],
 }
 
 impl Library<'_> {
@@ -346,10 +352,25 @@ pub fn check(
     lib: &Library,
     published: &[qed_deliveries::Attribution],
 ) -> Vec<(String, Check)> {
+    // The identities by payee key, for every asset an order was funded in.
+    let mut assets: Vec<[u8; 20]> = index
+        .events
+        .iter()
+        .filter_map(|l| match &l.event {
+            super::Event::Funded { asset, .. } => super::unhex(asset).ok()?.try_into().ok(),
+            _ => None,
+        })
+        .collect();
+    assets.sort_unstable();
+    assets.dedup();
+    let who = qed_savings::walk::identities::pairs(lib.identities, &assets, |w, a| {
+        super::payee_key(w, a)
+    });
     let recomputed = qed_savings::walk::attribute_all(
         &settlements(index, lib),
         &lib.public(),
         &lib.published_keys(),
+        &who,
     );
     let sorted = |v: Vec<String>| {
         let mut v: Vec<String> = v.into_iter().map(|s| s.to_ascii_lowercase()).collect();

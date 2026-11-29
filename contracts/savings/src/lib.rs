@@ -55,6 +55,9 @@ pub struct Rule {
     pub from_artifact: bool,
     /// The seller is not its own author.
     pub not_seller: bool,
+    /// Payees are counted by author identity, not by wallet (off: per
+    /// wallet, so one person with several wallets takes several shares).
+    pub identity: bool,
 }
 
 impl Rule {
@@ -68,6 +71,7 @@ impl Rule {
         bound_ref: true,
         from_artifact: true,
         not_seller: true,
+        identity: true,
     };
 }
 
@@ -134,22 +138,38 @@ pub fn lookup<'a, D: PartialEq, P>(prov: &'a [(D, P)], d: &D) -> Option<&'a P> {
     prov.iter().find(|(k, _)| k == d).map(|(_, p)| p)
 }
 
-/// `Savings.authorsOf`: the payees the provenance index names for an
-/// artifact's declarations, distinct and in first-seen order, less the
-/// seller.
+/// `Savings.whoOf`: the author identity a payee counts as, the one `who`
+/// lists, else itself. `who` is private to whoever holds it (owner
+/// decision, 2026-11-29: the owner's wallets are one author); nothing here
+/// says which payees it merges.
+pub fn who_of<P: PartialEq + Clone>(r: &Rule, who: &[(P, P)], a: &P) -> P {
+    if r.identity {
+        lookup(who, a).unwrap_or(a).clone()
+    } else {
+        a.clone()
+    }
+}
+
+/// `Savings.authorsOf`: the identities of the payees the provenance index
+/// names for an artifact's declarations, distinct and in first-seen order,
+/// less the seller's identity. Each identity is listed once, so it is paid
+/// one share however many of its wallets authored the lemmas
+/// (`Savings.identity_paid_once`).
 pub fn authors_of<D: PartialEq, P: PartialEq + Clone>(
     r: &Rule,
     prov: &[(D, P)],
     decls: &[D],
     seller: &P,
+    who: &[(P, P)],
 ) -> Vec<P> {
+    let seller = who_of(r, who, seller);
     let mut out: Vec<P> = Vec::new();
     for d in decls {
-        if let Some(p) = lookup(prov, d)
-            && (!r.not_seller || p != seller)
-            && !out.contains(p)
-        {
-            out.push(p.clone());
+        if let Some(p) = lookup(prov, d) {
+            let a = who_of(r, who, p);
+            if (!r.not_seller || a != seller) && !out.contains(&a) {
+                out.push(a);
+            }
         }
     }
     out

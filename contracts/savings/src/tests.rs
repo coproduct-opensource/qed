@@ -124,7 +124,7 @@ fn authors_are_distinct_first_seen_and_not_the_seller() {
     // The first payee of a declaration stays.
     assert_eq!(prov, vec![(1, "a"), (2, "a"), (3, "seller"), (4, "b")]);
     assert_eq!(
-        authors_of(&M, &prov, &[4, 1, 2, 3, 9], &"seller"),
+        authors_of(&M, &prov, &[4, 1, 2, 3, 9], &"seller", &[]),
         vec!["b", "a"]
     );
     // `mutant_notSeller_breaks_authors_from_artifact`.
@@ -136,7 +136,8 @@ fn authors_are_distinct_first_seen_and_not_the_seller() {
             },
             &prov,
             &[3],
-            &"seller"
+            &"seller",
+            &[]
         ),
         vec!["seller"]
     );
@@ -146,4 +147,64 @@ fn authors_are_distinct_first_seen_and_not_the_seller() {
 fn large_amounts_do_not_wrap() {
     let x = split(&M, u128::MAX, 0, true, 7);
     assert_eq!(x.total(), u128::MAX);
+}
+
+/// `Savings.Examples.one_author_two_wallets`, `without_the_map` and
+/// `owner_buying_pays_owner_nothing`, and the mutant
+/// `mutant_identity_breaks_identity_paid_once`: the owner's two wallets
+/// count as one author.
+#[test]
+fn the_owners_wallets_are_one_author() {
+    let (owner1, owner2, author_b, seller, buyer) = ("owner1", "owner2", "b", "seller", "buyer");
+    let one_owner = [(owner2, owner1)];
+    let mut prov: Vec<(u32, &str)> = Vec::new();
+    extend(&mut prov, &[1], &owner1);
+    extend(&mut prov, &[2], &owner2);
+    extend(&mut prov, &[3], &author_b);
+    let decls = [1, 2, 3];
+    let authors = authors_of(&M, &prov, &decls, &seller, &one_owner);
+    assert_eq!(authors, vec![owner1, author_b]);
+    let x = split(&M, usdc(40), usdc(25), false, authors.len() as u128);
+    assert_eq!(x, sp(0, 1_500_000, 2, 12_000_000));
+    // Without the map every wallet is its own identity.
+    assert_eq!(
+        authors_of(&M, &prov, &decls, &seller, &[]),
+        vec![owner1, owner2, author_b]
+    );
+    // The owner as the paying buyer: none of its wallets is an author.
+    let one_owner_buys = [(owner2, owner1), (buyer, owner1)];
+    let mut paid: Vec<&str> = authors_of(&M, &prov, &[1, 3], &seller, &one_owner_buys);
+    paid.retain(|a| *a != who_of(&M, &one_owner_buys, &buyer));
+    assert_eq!(paid, vec![author_b]);
+    // `mutant_identity_breaks_identity_paid_once`: counted per wallet, the
+    // owner takes two of three shares.
+    let per_wallet = Rule {
+        identity: false,
+        ..M
+    };
+    let mutant = authors_of(&per_wallet, &prov, &decls, &seller, &one_owner);
+    assert_eq!(mutant, vec![owner1, owner2, author_b]);
+    assert_eq!(
+        split(&M, usdc(40), usdc(25), false, mutant.len() as u128).per_author,
+        1_000_000
+    );
+}
+
+/// `Savings.Examples.merging_can_raise_the_pool_paid` and
+/// `per_author_antitone`, on a grid.
+#[test]
+fn merging_never_lowers_another_authors_share() {
+    let three = split(&M, 50, 0, false, 3);
+    let two = split(&M, 50, 0, false, 2);
+    assert_eq!(three.authors * three.per_author, 9);
+    assert_eq!(two.authors * two.per_author, 10);
+    for s in [0u128, 1, 7, 50, 1_000_000, 15_000_000] {
+        for n in 1..8u128 {
+            for n2 in 1..=n {
+                assert!(
+                    split(&M, s, 0, true, n).per_author <= split(&M, s, 0, true, n2).per_author
+                );
+            }
+        }
+    }
 }

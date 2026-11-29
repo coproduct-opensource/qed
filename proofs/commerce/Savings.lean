@@ -55,6 +55,9 @@ structure Rule where
   publicCheck : Bool := true
   /-- The paying buyer is not an author (off: it can be). -/
   noBuyer : Bool := true
+  /-- Payees are counted by author identity, not by wallet (off: per wallet,
+      so one person with several wallets takes several shares). -/
+  identity : Bool := true
 
 def Rule.model : Rule := {}
 
@@ -216,8 +219,13 @@ structure St where
   /-- The exclusion set: the keys of the pinned Lean library's
       declarations (`contracts/savings/library`). -/
   lib : List Nat := []
+  /-- Author identities: payee → the identity it counts as (owner decision,
+      2026-11-29: the owner's wallets are one author). A payee not listed is
+      its own identity. The list is private to the desk and the site that
+      hold it; the model says only how it is applied. -/
+  who : List (Nat × Nat) := []
 
-def init : St := ⟨empty, [], [], [], [], []⟩
+def init : St := ⟨empty, [], [], [], [], [], []⟩
 
 /-- The empty market with exclusion set `lib`. -/
 def initWith (lib : List Nat) : St := { init with lib := lib }
@@ -228,14 +236,20 @@ def refOf (s : St) (d : Nat) : Option Nat := ((s.refs.find? (·.1 == d)).map (·
 
 def lookup (prov : List (Nat × Nat)) (d : Nat) : Option Nat := (prov.find? (·.1 == d)).map (·.2)
 
-/-- The authors of an artifact's declarations outside the exclusion set,
-    distinct, less the seller and the paying buyer (a party is one number
-    here; the code compares payee keys, the buyer's being its address and
-    the order's asset). -/
-def authorsOf (r : Rule) (lib : List Nat) (prov : List (Nat × Nat)) (decls : List Nat)
-    (seller buyer : Nat) : List Nat :=
-  (((decls.filter (fun d => !r.library || !lib.contains d)).filterMap (lookup prov)).filter
-    (fun a => (!r.notSeller || a != seller) && (!r.noBuyer || a != buyer))).eraseDups
+/-- The identity a payee counts as: the one `who` lists, else itself. -/
+def whoOf (r : Rule) (who : List (Nat × Nat)) (a : Nat) : Nat :=
+  if r.identity then (lookup who a).getD a else a
+
+/-- The authors of an artifact's declarations outside the exclusion set, as
+    identities, distinct, less the seller's identity and the paying buyer's
+    (a party is one number here; the code compares payee keys, the buyer's
+    being its address and the order's asset). -/
+def authorsOf (r : Rule) (lib : List Nat) (who : List (Nat × Nat)) (prov : List (Nat × Nat))
+    (decls : List Nat) (seller buyer : Nat) : List Nat :=
+  ((((decls.filter (fun d => !r.library || !lib.contains d)).filterMap (lookup prov)).map
+    (whoOf r who)).filter
+    (fun a => (!r.notSeller || a != whoOf r who seller) &&
+      (!r.noBuyer || a != whoOf r who buyer))).eraseDups
 
 /-- The record a settlement of `d` writes, if any. -/
 def candidate (r : Rule) (ctx : Ctx) (s : St) (x : Entry) (d : Nat) : Option Record :=
@@ -246,7 +260,7 @@ def candidate (r : Rule) (ctx : Ctx) (s : St) (x : Entry) (d : Nat) : Option Rec
     | none => none
     | some p =>
       let ref := if r.boundRef then refOf s d else x.referral
-      let au := if r.fromArtifact then authorsOf r s.lib s.prov x.decls o.payee p.poster else x.claimed
+      let au := if r.fromArtifact then authorsOf r s.lib s.who s.prov x.decls o.payee p.poster else x.claimed
       some ⟨d, p.id, p.statement, p.poster, o.payee, x.block, priceOf s p.id, o.amount, ref, au,
         split r (priceOf s p.id) o.amount ref.isSome au.length⟩
 
@@ -276,6 +290,7 @@ def step (r : Rule) (ctx : Ctx) (s : St) (x : Entry) : St where
   prov := newProv r s x (newRecord r ctx s x)
   records := s.records ++ (newRecord r ctx s x).toList
   lib := s.lib
+  who := s.who
 
 def run (r : Rule) (ctx : Ctx) (s : St) (xs : List Entry) : St :=
   xs.foldl (step r ctx) s
@@ -286,9 +301,9 @@ def run (r : Rule) (ctx : Ctx) (s : St) (xs : List Entry) : St :=
 structure Spec (ctx : Ctx) (s : St) (x : Entry) (d : Nat) (m : Record) : Prop where
   order : ∃ o ∈ s.market.orders, o.digest = d ∧ o.phase = .funded ∧ ∃ p ∈ s.market.posts,
     joins ctx p o = true ∧ m = ⟨d, p.id, p.statement, p.poster, o.payee, x.block, priceOf s p.id,
-      o.amount, refOf s d, authorsOf .model s.lib s.prov x.decls o.payee p.poster,
+      o.amount, refOf s d, authorsOf .model s.lib s.who s.prov x.decls o.payee p.poster,
       split .model (priceOf s p.id) o.amount (refOf s d).isSome
-        (authorsOf .model s.lib s.prov x.decls o.payee p.poster).length⟩
+        (authorsOf .model s.lib s.who s.prov x.decls o.payee p.poster).length⟩
 
 theorem candidate_spec (ctx : Ctx) (s : St) (x : Entry) (d : Nat) (m : Record)
     (h : candidate .model ctx s x d = some m) : Spec ctx s x d m := by
@@ -518,12 +533,14 @@ theorem referral_bound_before_funding (ctx : Ctx) (s : St) (x : Entry) (m : Reco
   rw [md, hmeq]
 
 /-- **The authors come from the artifact**: a record's authors are a
-    function of the settled artifact's declarations and the provenance
-    index alone, and never include the seller. The shares are the split
-    of the record's own price, amount, referrer and authors. -/
+    function of the settled artifact's declarations, the provenance index
+    and the identity map alone, and never include the seller's identity.
+    The shares are the split of the record's own price, amount, referrer
+    and authors. -/
 theorem authors_from_artifact (ctx : Ctx) (s : St) (x : Entry) (m : Record)
     (h : newRecord .model ctx s x = some m) :
-    m.authors = authorsOf .model s.lib s.prov x.decls m.seller m.buyer ∧ m.seller ∉ m.authors ∧
+    m.authors = authorsOf .model s.lib s.who s.prov x.decls m.seller m.buyer ∧
+      whoOf .model s.who m.seller ∉ m.authors ∧
       m.split = split .model m.cap m.amount m.referrer.isSome m.authors.length := by
   obtain ⟨d, _, md, sp⟩ := newRecord_spec ctx s x m h
   obtain ⟨o, _, _, _, p, _, _, rfl⟩ := sp.order
@@ -533,20 +550,61 @@ theorem authors_from_artifact (ctx : Ctx) (s : St) (x : Entry) (m : Record)
   have := (List.mem_filter.mp (List.mem_eraseDups.mp hm)).2
   simp at this
 
-/-- **A declaration in the exclusion set never earns a share**: every
-    author of a record is the first payee of some declaration of the
-    settled artifact that is outside the set. -/
+/-- **A declaration in the exclusion set never earns a share**, and **every
+    author is an identity**: each author of a record is the identity of the
+    first payee of some declaration of the settled artifact outside the set. -/
 theorem excluded_never_earns (ctx : Ctx) (s : St) (x : Entry) (m : Record)
     (h : newRecord .model ctx s x = some m) :
-    ∀ a ∈ m.authors, ∃ d ∈ x.decls, s.lib.contains d = false ∧ lookup s.prov d = some a := by
+    ∀ a ∈ m.authors, ∃ d ∈ x.decls, s.lib.contains d = false ∧
+      ∃ p, lookup s.prov d = some p ∧ whoOf .model s.who p = a := by
   obtain ⟨ha, _, _⟩ := authors_from_artifact ctx s x m h
   intro a hm
   rw [ha] at hm
   simp only [authorsOf, Rule.model, Bool.not_true, Bool.false_or] at hm
   have h1 := (List.mem_filter.mp (List.mem_eraseDups.mp hm)).1
-  obtain ⟨d, hd, hl⟩ := List.mem_filterMap.mp h1
+  obtain ⟨p, hp, hw⟩ := List.mem_map.mp h1
+  obtain ⟨d, hd, hl⟩ := List.mem_filterMap.mp hp
   have hd' := List.mem_filter.mp hd
-  exact ⟨d, hd'.1, by simpa using hd'.2, hl⟩
+  exact ⟨d, hd'.1, by simpa using hd'.2, p, hl, hw⟩
+
+/-- `eraseDups` leaves no element twice. -/
+theorem nodup_eraseDups (l : List Nat) : l.eraseDups.Nodup := by
+  match l with
+  | [] => simp
+  | a :: as =>
+    rw [List.eraseDups_cons, List.nodup_cons]
+    have : (as.filter fun b => !b == a).length < as.length + 1 :=
+      Nat.lt_add_one_of_le (List.length_filter_le _ as)
+    refine ⟨fun hm => ?_, nodup_eraseDups _⟩
+    have := (List.mem_filter.mp (List.mem_eraseDups.mp hm)).2
+    simp at this
+termination_by l.length
+
+/-- **One share per identity**: a record lists each author identity once,
+    so the 20 % pool is divided among distinct identities, not wallets. -/
+theorem one_share_per_identity (ctx : Ctx) (s : St) (x : Entry) (m : Record)
+    (h : newRecord .model ctx s x = some m) : m.authors.Nodup := by
+  rw [(authors_from_artifact ctx s x m h).1]
+  exact nodup_eraseDups _
+
+/-- **An identity is paid at most one author share**: whatever wallets map
+    to it, the author shares a record pays identity `a` are at most one
+    `perAuthor`. -/
+theorem identity_paid_once (ctx : Ctx) (s : St) (x : Entry) (m : Record)
+    (h : newRecord .model ctx s x = some m) (a : Nat) :
+    m.authors.count a * m.split.perAuthor ≤ m.split.perAuthor := by
+  rw [(one_share_per_identity ctx s x m h).count]
+  split <;> simp
+
+/-- Fewer authors never lowers any one author's share: merging wallets into
+    one identity leaves every other author at least what it had. -/
+theorem per_author_antitone (cap amount : Nat) (ref : Bool) {n n' : Nat} (hn : 0 < n')
+    (h : n' ≤ n) :
+    (split .model cap amount ref n).perAuthor ≤ (split .model cap amount ref n').perAuthor := by
+  have hn0 : n ≠ 0 := by omega
+  have hn0' : n' ≠ 0 := by omega
+  simp only [split, Rule.model, ite_true, hn0, hn0', ite_false]
+  exact Nat.div_le_div_left h hn
 
 
 /-- **No credit for a public declaration**: a settlement adds to the index
@@ -567,9 +625,11 @@ theorem no_credit_for_public (ctx : Ctx) (s : St) (x : Entry) :
     · exact .inr (by simpa using hp)
 
 /-- **No self-credit**: neither the settlement's seller nor the buyer who
-    pays it is ever one of its authors. -/
+    pays it is ever one of its authors, as identities: a lemma by one of the
+    owner's wallets earns nothing in a proof another of them sells or buys. -/
 theorem no_self_credit (ctx : Ctx) (s : St) (x : Entry) (m : Record)
-    (h : newRecord .model ctx s x = some m) : m.seller ∉ m.authors ∧ m.buyer ∉ m.authors := by
+    (h : newRecord .model ctx s x = some m) :
+    whoOf .model s.who m.seller ∉ m.authors ∧ whoOf .model s.who m.buyer ∉ m.authors := by
   obtain ⟨ha, _, _⟩ := authors_from_artifact ctx s x m h
   rw [ha]
   simp only [authorsOf, Rule.model, Bool.not_true, Bool.false_or]
@@ -731,6 +791,56 @@ def ownBuyer : List Entry := first ++ tradeFor authorA 6 s0006 (usdc 40) (usdc 2
 theorem buyer_earns_nothing :
     (records .model ownBuyer).map (·.authors) = [[], []] := by decide
 
+/-! ### One author, several wallets (owner decision, 2026-11-29)
+
+The owner's wallets `owner1` and `owner2` count as one author, `owner1`.
+Each introduces a declaration at its price; author B introduces a third.
+S0006's seller then reuses all three at 25 USDC on a 40 USDC post: the
+15 USDC saving's 3 USDC pool goes to two identities, 1.5 each, not to three
+wallets at 1 each. -/
+def owner1 : Nat := 0xC1
+def owner2 : Nat := 0xC2
+def oneOwner : List (Nat × Nat) := [(owner2, owner1)]
+
+def recordsWho (r : Rule) (who : List (Nat × Nat)) (xs : List Entry) : List Record :=
+  (run r tctx { init with who := who } xs).records
+
+def wallets : List Entry :=
+  trade 1 0x1 (usdc 10) (usdc 10) owner1 none [1] 100 ++
+  trade 2 0x2 (usdc 10) (usdc 10) owner2 none [2] 103 ++
+  trade 3 0x3 (usdc 10) (usdc 10) authorB none [3] 106 ++
+  trade 6 s0006 (usdc 40) (usdc 25) sellerKey none [1, 2, 3] 110
+
+theorem one_author_two_wallets :
+    ((recordsWho .model oneOwner wallets).getLast?).map (fun m => (m.authors, m.split)) =
+      some ([owner1, authorB], ⟨0, 1500000, 2, 12000000⟩) := by decide
+
+/-- Without the map every wallet is its own identity: three authors. -/
+theorem without_the_map :
+    ((recordsWho .model [] wallets).getLast?).map (·.authors) =
+      some [owner1, owner2, authorB] := by decide
+
+/-- The owner as the paying buyer: `owner2` posts S0006, so neither of the
+    owner's wallets is its author; B alone takes the pool. -/
+def ownerBuys : List Entry :=
+  trade 1 0x1 (usdc 10) (usdc 10) owner1 none [1] 100 ++
+  trade 3 0x3 (usdc 10) (usdc 10) authorB none [3] 106 ++
+  tradeFor owner2 6 s0006 (usdc 40) (usdc 25) sellerKey [1, 3] 110
+
+theorem owner_buying_pays_owner_nothing :
+    ((recordsWho .model oneOwner ownerBuys).getLast?).map (·.authors) = some [authorB] := by decide
+
+/-- A corrected assumption: merging wallets can *raise* what the pool pays
+    out, by rounding. A 10-unit pool over three authors pays 9 (3 each);
+    over two it pays 10. What merging never does is lower another author's
+    share (`per_author_antitone`) or pay one identity twice
+    (`identity_paid_once`); the split's total is the saving either way
+    (`split_exact`). -/
+theorem merging_can_raise_the_pool_paid :
+    let three := split .model 50 0 false 3
+    let two := split .model 50 0 false 2
+    three.authors * three.perAuthor = 9 ∧ two.authors * two.perAuthor = 10 := by decide
+
 end Nucleus.ProofCommerce.Savings.Examples
 
 /-! ## Mutants
@@ -809,7 +919,7 @@ def lastWins (xs : List Entry) : List (Nat × Nat) :=
 def readTime (xs : List Entry) : List (List Nat) :=
   ((run .model tctx init xs).records.zip
     (xs.filter (fun x => match x.event with | .settled _ => true | _ => false))).map
-    fun (m, x) => authorsOf .model [] (lastWins xs) x.decls m.seller m.buyer
+    fun (m, x) => authorsOf .model [] [] (lastWins xs) x.decls m.seller m.buyer
 
 def later : List Entry := both ++ trade 7 0x7 (usdc 10) (usdc 10) authorB none [1, 2] 120
 
@@ -831,6 +941,17 @@ theorem mutant_noBuyer_breaks_no_self_credit :
     with the library declaration 2. -/
 theorem mutant_library_breaks_excluded_never_earns :
     (recordsWith { library := false } [2] both).map (·.authors) = [[], [authorA]] := by decide
+
+/-- S15, against `identity_paid_once`: counted per wallet, the owner's two
+    wallets take two of three shares (2 USDC of the 3 USDC pool) where one
+    identity takes one of two (1.5), and author B drops from 1.5 to 1. -/
+theorem mutant_identity_breaks_identity_paid_once :
+    ((recordsWho { identity := false } oneOwner wallets).getLast?).map
+        (fun m => (m.authors, m.split.perAuthor)) =
+      some ([owner1, owner2, authorB], 1000000) ∧
+    ((recordsWho .model oneOwner wallets).getLast?).map
+        (fun m => (m.authors, m.split.perAuthor)) =
+      some ([owner1, authorB], 1500000) := by decide
 
 end Nucleus.ProofCommerce.Savings.Mutants
 
@@ -863,4 +984,12 @@ namespace Nucleus.ProofCommerce.Savings
 #guard_msgs in #print axioms no_credit_for_public
 /-- info: 'Nucleus.ProofCommerce.Savings.no_self_credit' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms no_self_credit
+end Nucleus.ProofCommerce.Savings
+namespace Nucleus.ProofCommerce.Savings
+/-- info: 'Nucleus.ProofCommerce.Savings.one_share_per_identity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms one_share_per_identity
+/-- info: 'Nucleus.ProofCommerce.Savings.identity_paid_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms identity_paid_once
+/-- info: 'Nucleus.ProofCommerce.Savings.per_author_antitone' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms per_author_antitone
 end Nucleus.ProofCommerce.Savings

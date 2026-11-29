@@ -288,7 +288,7 @@ fn read_time(xs: &[Entry]) -> Vec<Vec<Word>> {
     }
     recs.iter()
         .zip(&settled)
-        .map(|(m, x)| authors_of(&M, &last, &x.decls, &m.seller))
+        .map(|(m, x)| authors_of(&M, &last, &x.decls, &m.seller, &[]))
         .collect()
 }
 
