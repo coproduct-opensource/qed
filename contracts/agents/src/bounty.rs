@@ -11,9 +11,16 @@
 //!   ▲                                     │                                        │
 //!   ├── funding deadline, nothing signed ─┘ (withdraw)        vault: settled ──▶ Settled
 //!   │                                          funded, past delivery deadline ─▶ refund, claim ─▶ Refunded
-//!   │                                          not funded, past funding deadline ─▶ Lapsed
-//!   └──────────────── Settled | Refunded | Lapsed | Withdrawn ◀────────────────────┘
+//!   │                                          not funded, past its own funding deadline ─▶ Posted again
+//!   └──────────────── Settled | Refunded | Withdrawn ◀───────────────────────────────┘
 //! ```
+//!
+//! A lapse reopens the post (2026-11-28, `proofs/commerce/LadderPost.lean`,
+//! `lapsed`): the order was fundable only until its own `fundBy`, which the
+//! vault enforces, while the post stays live on the board until the post's.
+//! Until then a lapse closed the journal and left the post live and
+//! unserved, so a one-shot row stopped at its post limit and dropped the next
+//! offer that won its window ("no row of this desk holds task").
 //!
 //! The rules live in two places. `Ledger::apply` admits only the moves in the
 //! diagram, so a journal that records anything else does not replay. `run`
@@ -291,6 +298,10 @@ pub struct Ledger {
     pub referrals: Vec<(Hash, Address, Hash)>,
     /// Shares owed and not yet journaled paid, in the order they were owed.
     pub owed: Vec<crate::payout::Share>,
+    /// The post a lapse reopened, while nothing else has happened to it: a
+    /// journal written before 2026-11-28 may hold an intent for a new post
+    /// right after the lapse (it closed the journal then), and still replays.
+    reopened: Option<Hash>,
     lines: usize,
 }
 
@@ -309,12 +320,14 @@ impl Ledger {
             checkpoint,
             referrals: vec![],
             owed: vec![],
+            reopened: None,
             lines: 1,
         }
     }
     /// Admit one event, or say why the diagram does not allow it here.
     fn apply(&mut self, entry: &Entry) -> Result<(), &'static str> {
         let open = self.open.take();
+        let reopened = self.reopened;
         let next = match (entry, open) {
             (Entry::Opened(_), _) => return Err("a journal is opened once, on its first line"),
             (Entry::Stopped { .. }, open) => open,
@@ -342,6 +355,12 @@ impl Ledger {
                 open
             }
             (Entry::Intent(task), None) => Some(Open::Intent(task.clone())),
+            // Before 2026-11-28 a lapse closed the journal and the next post
+            // followed, leaving the lapsed one live on the board. Nothing
+            // writes this shape now: a reopened post is withdrawn or signed for.
+            (Entry::Intent(task), Some(Open::Posted(posted))) if reopened == Some(posted.id) => {
+                Some(Open::Intent(task.clone()))
+            }
             (Entry::Intent(_), Some(_)) => return Err("a task is posted while another is open"),
             (Entry::Posted { task, .. }, Some(Open::Intent(intent))) if *task == intent.id => {
                 self.posted += 1;
@@ -401,16 +420,26 @@ impl Ledger {
                 self.checkpoint = self.checkpoint.max(*block);
                 None
             }
-            (Entry::Lapsed { digest, block }, Some(Open::Signed(_, order)))
+            // The order can never be funded now; the post it answered is live.
+            (Entry::Lapsed { digest, block }, Some(Open::Signed(task, order)))
                 if *digest == order.digest =>
             {
                 self.checkpoint = self.checkpoint.max(*block);
-                None
+                self.reopened = Some(task.id);
+                Some(Open::Posted(task))
             }
             (Entry::Settled { .. } | Entry::Refunded { .. } | Entry::Lapsed { .. }, _) => {
                 return Err("an outcome for an order that is not the open one");
             }
         };
+        match entry {
+            // Lines that leave the open post as it was keep what reopened it.
+            Entry::Lapsed { .. }
+            | Entry::Stopped { .. }
+            | Entry::Owed { .. }
+            | Entry::Paid { .. } => {}
+            _ => self.reopened = None,
+        }
         self.open = next;
         self.lines += 1;
         Ok(())
@@ -1248,8 +1277,8 @@ pub fn finish_beside(journal: &Shared, others: &[Shared], market: &mut dyn Marke
         let open = locked(journal)?.ledger().open.clone();
         let order = match open {
             Some(Open::Signed(_, order)) => order,
-            // The order reached its end in this call.
-            None if moved => return Ok(()),
+            // The order reached its end in this call (a lapse reopens the post).
+            None | Some(Open::Posted(_)) if moved => return Ok(()),
             None => return Err(Unfinished::NoSignedOrder("nothing".into()).into()),
             Some(Open::Intent(task)) => {
                 let open = format!("intent {}", hex(&task.id));

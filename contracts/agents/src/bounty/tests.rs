@@ -134,6 +134,8 @@ struct Fake {
     savings: Vec<Seen>,
     /// Shares `pay_owed` was asked to pay, each call.
     owed_asked: Vec<usize>,
+    /// Orders signed so far: each gets its own digest.
+    signs: u8,
 }
 /// One `savings` call as the fake saw it.
 type Seen = (Hash, u64, Option<(Address, Hash)>);
@@ -154,6 +156,7 @@ impl Fake {
             broke_after: None,
             savings: vec![],
             owed_asked: vec![],
+            signs: 0,
         }
     }
     fn degraded(&self) -> usize {
@@ -178,6 +181,11 @@ impl Fake {
     /// A seller's offer passes review and the desk signs: journaled first,
     /// as the real desk does, then the desk is closed.
     fn sign(&mut self, amount: u64) -> Hash {
+        let fund_by = self.open_task().expect("a posted task").fund_by;
+        self.sign_until(amount, fund_by)
+    }
+    /// `sign`, for an order the seller made fundable only until `fund_by`.
+    fn sign_until(&mut self, amount: u64, fund_by: u64) -> Hash {
         let task = self.open_task().expect("a posted task");
         assert!(
             self.desks.contains(&task.id),
@@ -185,6 +193,8 @@ impl Fake {
         );
         let mut digest = task.id;
         digest[0] ^= 0xff;
+        digest[1] ^= self.signs;
+        self.signs += 1;
         let order = vault::Order {
             buyer: BUYER,
             seller: SELLER,
@@ -194,7 +204,7 @@ impl Fake {
             program: [0x55; 32],
             policy_hash: [0x66; 32],
             base: [0; 32],
-            fund_by: task.fund_by,
+            fund_by,
             deliver_by: task.deliver_by,
             salt: [7; 32],
             context: [8; 32],
@@ -852,15 +862,16 @@ fn a_signed_order_that_is_never_funded_lapses_and_costs_nothing() {
                 .is_some_and(|task| fake.desks.contains(&task.id))
         {
             fake.sign(100);
-            // Nobody funds; the fake counts a live post until it ends.
-            fake.world.borrow_mut().posts -= 1;
         }
     }));
-    // A lapse is not a task (R-4, 2026-11-14): the bounty posts again, and
-    // nobody answers that post, whose window ends; then the wallet is empty.
-    fake.broke_after = Some(1);
+    // A lapse is not a task (R-4, 2026-11-14). It reopens the post, whose
+    // window has ended with the order's, so the post is withdrawn (before
+    // 2026-11-28 it was left live on the board); the bounty posts again, and
+    // nobody answers that post either; then the wallet is empty.
+    fake.broke_after = Some(2);
     assert_eq!(run(limits, &journal, &mut fake).unwrap(), Stop::Wallet);
     assert_eq!(journal.lock().unwrap().ledger().posted, 2);
+    assert_eq!(world.borrow().withdrawals, 2);
     assert_eq!(journal.lock().unwrap().ledger().settled, 0);
     assert_eq!((world.borrow().paid, world.borrow().wallet), (0, 1_000));
     assert!(fs::read_to_string(&path).unwrap().contains("\"lapsed\""));
@@ -1481,12 +1492,58 @@ fn a_ladder_order_that_is_never_funded_lapses_and_nothing_is_posted_after() {
             .is_some_and(|task| fake.desks.contains(&task.id))
         {
             fake.sign(100);
-            fake.world.borrow_mut().posts -= 1;
         }
     }));
     assert_eq!(run(ONE_SHOT, &journal, &mut fake).unwrap(), Stop::PostLimit);
-    assert_eq!(world.borrow().posts_ever, 1);
+    // The order was fundable as long as the post: the lapse reopens a post
+    // whose window has ended, and it is withdrawn.
+    assert_eq!(
+        (world.borrow().posts_ever, world.borrow().withdrawals),
+        (1, 1)
+    );
     assert!(fs::read_to_string(&path).unwrap().contains("\"lapsed\""));
+}
+
+/// S0001 on 2026-11-28: the first seller's order was fundable for minutes,
+/// went unfunded, and lapsed at block 63,588,597, hours before the post's
+/// own deadline. The post was still live on the board, so the lapse reopens
+/// it (`LadderPost.lean`, `lapsed`): a second seller is signed for, funds
+/// and settles, and nothing is posted twice. Red before the fix: the lapse
+/// closed the journal and the one-shot row stopped at its post limit.
+#[test]
+fn a_ladder_order_that_lapses_inside_its_post_window_reopens_the_post() {
+    let (path, world) = (scratch(), ladder_chain());
+    let journal = open(&path);
+    let mut fake = Fake::new(&world, &journal);
+    fake.script = Some(Box::new(|fake: &mut Fake| {
+        let Some(task) = fake.open_task() else {
+            return;
+        };
+        if !fake.desks.contains(&task.id) {
+            return;
+        }
+        if fake.signs == 0 {
+            // Fundable for one minute; nobody funds it.
+            let now = fake.world.borrow().clock;
+            fake.sign_until(100, now + 60);
+        } else {
+            fake.trade(100);
+        }
+    }));
+    assert_eq!(run(ONE_SHOT, &journal, &mut fake).unwrap(), Stop::TaskLimit);
+    let ledger = journal.lock().unwrap().ledger().clone();
+    assert_eq!(
+        (ledger.posted, ledger.settled, ledger.signed.len()),
+        (1, 1, 2)
+    );
+    let w = world.borrow();
+    assert_eq!((w.posts_ever, w.withdrawals, w.paid), (1, 0, 100));
+    let text = fs::read_to_string(&path).unwrap();
+    let lapsed = text.find("\"lapsed\"").expect("the first order lapsed");
+    assert!(
+        text[lapsed..].contains("\"signed\""),
+        "a second order was signed for after the lapse"
+    );
 }
 
 /// Gap 3: no post from a wallet short of the cap in tokens, or of the gas

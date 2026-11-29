@@ -205,8 +205,9 @@ fn the_lean_table() {
     assert!(error.contains("no row of this desk holds task"), "{error}");
     assert_eq!(ledger(&j1).signed, vec![[101; 32]]);
 
-    // G8: past S0001's funding deadline unfunded, its order commits nothing,
-    // and lapsing it leaves S0007's and S0006's journals as they were.
+    // G8: past S0001's funding deadline unfunded, its order commits nothing;
+    // lapsing it reopens S0001's post, which past the post's deadline commits
+    // nothing either, and leaves S0007's and S0006's journals as they were.
     assert_eq!(
         exposure(&signed1, s1.fund_by + 1, &mut |_| Ok(Phase::Empty)).unwrap(),
         0
@@ -219,7 +220,11 @@ fn the_lean_table() {
             block: 2_000,
         })
         .unwrap();
-    assert_eq!(ledger(&j1).open, None);
+    assert!(matches!(&ledger(&j1).open, Some(Open::Posted(t)) if t.id == s1.id));
+    assert_eq!(
+        exposure(&ledger(&j1).open, s1.fund_by + 1, &mut |_| Ok(Phase::Empty)).unwrap(),
+        0
+    );
     assert_eq!((ledger(&j7), ledger(&j6)), before);
 }
 
@@ -332,4 +337,112 @@ fn a_referred_signature_journals_its_referral_before_the_signature() {
     assert!(matches!(l1.open, Some(Open::Signed(..))));
     record_signature(&[j1, j7.clone()], &signed(&s7, 107)).unwrap();
     assert!(ledger(&j7).referrals.is_empty());
+}
+
+/// S0001's order with its own, shorter funding deadline, as the seller made
+/// it: five minutes after it was signed, inside the post's.
+fn order_until(task: &TaskRef, digest: u8, fund_by: u64) -> OrderRef {
+    let mut order = order(task, digest);
+    order.order.fund_by = fund_by;
+    order
+}
+
+/// G9 and G10 of proofs/commerce/LadderMulti.lean (`relapse`): S0001's order
+/// lapses unfunded inside the post's window; the post reopens at its cap,
+/// and the next seller's signature is journaled in S0001's row. Red before
+/// 2026-11-28 with "no row of this desk holds task", the line the host desk
+/// logged at 23:33 UTC that day for an offer that had won its window.
+#[test]
+fn a_lapsed_order_reopens_its_row_for_the_next_signature() {
+    let (s1, s7, s6) = rows();
+    let j1 = posted("s0001", &s1);
+    let j7 = posted("s0007", &s7);
+    let j6 = posted("s0006", &s6);
+    let journals = [j1.clone(), j7.clone(), j6.clone()];
+    let first = order_until(&s1, 101, NOW + 300);
+    j1.lock()
+        .unwrap()
+        .record(Entry::Signed {
+            task: s1.id,
+            order: first.clone(),
+        })
+        .unwrap();
+    j1.lock()
+        .unwrap()
+        .record(Entry::Lapsed {
+            digest: first.digest,
+            block: 63_588_597,
+        })
+        .unwrap();
+    let open = ledger(&j1).open;
+    assert!(matches!(&open, Some(Open::Posted(t)) if t.id == s1.id));
+    // G9: reopened inside its window, S0001 commits its cap again.
+    assert_eq!(
+        exposure(&open, NOW + 301, &mut |_| Ok(Phase::Empty)).unwrap(),
+        40_000_000
+    );
+    let opens: Vec<_> = journals.iter().map(|j| ledger(j).open).collect();
+    assert_eq!(all(&opens, NOW + 301, Phase::Empty), 110_000_000);
+    record_signature(&journals, &signed(&s1, 102)).unwrap();
+    let after = ledger(&j1);
+    assert_eq!(after.signed, vec![[101; 32], [102; 32]]);
+    assert!(
+        matches!(&after.open, Some(Open::Signed(t, o)) if t.id == s1.id && o.digest == [102; 32])
+    );
+    // Both orders explain a deposit: only the second can be funded (the
+    // vault refuses the first past its own deadline), and a restart that
+    // finds either is admitted.
+    let ledgers = [ledger(&j1), ledger(&j7), ledger(&j6)];
+    assert_eq!(unexplained(&ledgers, &[[102; 32]]), None);
+}
+
+/// S0001's journal on the host on 2026-11-28 had this shape: v0.2.4's
+/// three lines, the signature, the lapse, and `stopped` at the post limit.
+/// It replays to an open post (a `stopped` line changes nothing open), so
+/// the next start resumes the post instead of leaving it live and unserved.
+#[test]
+fn a_journal_stopped_after_a_lapse_replays_to_its_open_post() {
+    let (s1, ..) = rows();
+    let path = scratch("s0001");
+    let journal = reopen(&path, S0001_V024);
+    let task = match ledger(&journal).open {
+        Some(Open::Posted(task)) => task,
+        open => panic!("not an open post: {open:?}"),
+    };
+    let first = order_until(&task, 101, 1_795_908_084);
+    {
+        let mut journal = journal.lock().unwrap();
+        journal
+            .record(Entry::Signed {
+                task: task.id,
+                order: first.clone(),
+            })
+            .unwrap();
+        journal
+            .record(Entry::Lapsed {
+                digest: first.digest,
+                block: 63_588_597,
+            })
+            .unwrap();
+        journal
+            .record(Entry::Stopped {
+                reason: "the post limit is reached; nothing more is posted".into(),
+            })
+            .unwrap();
+    }
+    let text = fs::read_to_string(&path).unwrap();
+    let replayed = replay(&text).unwrap();
+    assert_eq!(
+        (replayed.posted, replayed.settled, replayed.signed.len()),
+        (1, 0, 1)
+    );
+    let Some(Open::Posted(posted)) = &replayed.open else {
+        panic!("not an open post: {:?}", replayed.open);
+    };
+    assert_eq!((posted.id, posted.fund_by), (task.id, 1_796_286_711));
+    assert_eq!(s1.fund_by, posted.fund_by);
+    assert_eq!(
+        route(std::slice::from_ref(&replayed.open), posted.id),
+        Some(0)
+    );
 }

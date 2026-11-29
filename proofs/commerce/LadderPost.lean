@@ -23,7 +23,19 @@ set_option warningAsError true
    salt, so a new intent's ID is not on the board (`fresh` premise of
    `intent`). One nonce lane per wallet: a post transaction in flight is
    mined or dropped, never both, and nothing is sent from the buyer while it
-   is in flight (`inflight`). -/
+   is in flight (`inflight`).
+
+   A signed order carries its own funding deadline, the seller's choice
+   within the post's (`desk.rs`, `Refused::LateFunding`), and the vault
+   refuses to fund it after that (`NucleusVault3.sol` `fund`,
+   `if (block.timestamp > o.fundBy) revert FundingExpired()`). An order that
+   lapses unfunded therefore never funds, but the post it answered is still
+   live on the board until its own deadline. Since 2026-11-28 a lapse
+   reopens the post (`lapsed`), so a later offer for it is signed for. Until
+   then a lapse closed the journal while the post stayed live: S0001's order
+   lapsed at block 63,588,597, the row stopped at its post limit, and at
+   23:33 UTC an offer that won its window for that post was dropped ("no row
+   of this desk holds task"). `live_post_is_served` is what that broke. -/
 namespace Nucleus.ProofCommerce.LadderPost
 
 /-- What the journal has open (`bounty::Open`, with `none` for nothing). -/
@@ -69,6 +81,10 @@ structure State where
   now : Nat
   usdc : Nat
   eth : Nat
+  /-- The funding deadline of the order last signed for (its `fundBy`). -/
+  orderBy : Nat
+  /-- The funding deadlines of the orders that lapsed: each is past. -/
+  stale : List Nat
 
 def State.onBoard (s : State) (id : Nat) : Prop := ∃ w, (id, w) ∈ s.board
 
@@ -108,10 +124,10 @@ inductive Step (k : Terms) : State → State → Prop where
       (open_ : s.open_ = .posted id) (live : (id, false) ∈ s.board) :
       Step k s { s with open_ := .none, board := withdrawIn id s.board }
   /-- The desk signs the first passing offer (journaled before it leaves). -/
-  | sign (s : State) (id : Nat) (open_ : s.open_ = .posted id) :
-      Step k s { s with open_ := .signed id, phase := .empty }
+  | sign (s : State) (id by_ : Nat) (within : by_ ≤ k.fundBy) (open_ : s.open_ = .posted id) :
+      Step k s { s with open_ := .signed id, phase := .empty, orderBy := by_ }
   /-- The seller's `fund`: the deposit leaves the buyer's wallet. -/
-  | fund (s : State) (empty : s.phase = .empty) (inTime : s.now ≤ k.fundBy)
+  | fund (s : State) (empty : s.phase = .empty) (inTime : s.now ≤ s.orderBy)
       (covered : k.cap ≤ s.usdc) :
       Step k s { s with phase := .funded, usdc := s.usdc - k.cap }
   | settle (s : State) (funded : s.phase = .funded) (inTime : s.now ≤ k.deliverBy) :
@@ -129,15 +145,17 @@ inductive Step (k : Terms) : State → State → Prop where
   | refunded (s : State) (id : Nat) (open_ : s.open_ = .signed id)
       (done : s.phase = .refunded) (paid : s.owed = 0) :
       Step k s { s with open_ := .none }
+  /-- The signed order went unfunded past its own deadline: the vault will
+      never fund it, and the post it answered is open again. -/
   | lapsed (s : State) (id : Nat) (open_ : s.open_ = .signed id)
-      (empty : s.phase = .empty) (late : k.fundBy < s.now) :
-      Step k s { s with open_ := .none }
-  | tick (s : State) : Step k s { s with now := s.now + 1 }
+      (empty : s.phase = .empty) (late : s.orderBy < s.now) :
+      Step k s { s with open_ := .posted id, stale := s.orderBy :: s.stale }
+  | tick (s : State) (n : Nat) : Step k s { s with now := s.now + n }
 
 /-- A fresh journal: nothing open, nothing posted, nothing in flight. -/
 def initial (usdc eth now : Nat) : State :=
   { open_ := .none, posted := 0, board := [], inflight := none, fresh := false,
-    phase := .empty, owed := 0, now, usdc, eth }
+    phase := .empty, owed := 0, now, usdc, eth, orderBy := 0, stale := [] }
 
 inductive Reachable (k : Terms) (start : State) : State → Prop where
   | start : Reachable k start start
@@ -162,6 +180,14 @@ structure Inv (s : State) : Prop where
   live : ∀ id, s.open_ = .posted id → (id, false) ∈ s.board
   /-- The journal counts at most one post. -/
   atMostOne : s.posted ≤ 1
+  /-- A signed-for post is live on the board too: nothing withdraws it. -/
+  slive : ∀ id, s.open_ = .signed id → (id, false) ∈ s.board
+  /-- A live post no funded, settled or refunded order has answered is the
+      journal's open intent, post or signed order: the desk still serves it. -/
+  served : ∀ id, (id, false) ∈ s.board → s.phase = .empty →
+    s.open_ = .intent id ∨ s.open_ = .posted id ∨ s.open_ = .signed id
+  /-- Every lapsed order's funding deadline is past. -/
+  staleLate : ∀ d ∈ s.stale, d < s.now
 
 theorem initial_inv (usdc eth now : Nat) : Inv (initial usdc eth now) := by
   constructor <;> simp [initial]
@@ -169,6 +195,19 @@ theorem initial_inv (usdc eth now : Nat) : Inv (initial usdc eth now) := by
 theorem length_withdrawIn (id : Nat) (b : List (Nat × Bool)) :
     (withdrawIn id b).length = b.length := by
   simp [withdrawIn]
+
+theorem Inv.board_le {s : State} (h : Inv s) : s.board.length ≤ 1 := by
+  have := h.one
+  split at this <;> omega
+
+theorem board_one {b : List (Nat × Bool)} {a x : Nat × Bool} (h : b.length ≤ 1)
+    (ha : a ∈ b) (hx : x ∈ b) : x = a := by
+  cases b with
+  | nil => simp at ha
+  | cons y rest =>
+    cases rest with
+    | nil => simp at ha hx; rw [ha, hx]
+    | cons z rest' => simp at h
 
 theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv t := by
   cases step with
@@ -192,6 +231,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; simp at hx
       · intro x hx; simp at hx
       · simp [first]
+      · intro x hx; simp at hx
+      · intro x hx; simp [board] at hx
+      · exact h.staleLate
   | send id open_ here quiet =>
       obtain ⟨_, board, _⟩ := h.fresh here
       constructor
@@ -203,6 +245,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; exact h.after x hx
       · intro x hx; exact h.live x hx
       · exact h.atMostOne
+      · exact h.slive
+      · exact h.served
+      · exact h.staleLate
   | mine id sent =>
       have one := h.one
       simp [sent] at one
@@ -222,6 +267,11 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; exact h.after x hx
       · intro x hx; rw [openI] at hx; cases hx
       · exact h.atMostOne
+      · intro x hx; rw [openI] at hx; cases hx
+      · intro x hx _
+        simp [one] at hx
+        subst hx; exact Or.inl openI
+      · exact h.staleLate
   | drop id sent =>
       have openI := h.flight id sent
       have notFresh : s.fresh = false := by
@@ -237,6 +287,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; exact h.after x hx
       · intro x hx; rw [openI] at hx; cases hx
       · exact h.atMostOne
+      · exact h.slive
+      · exact h.served
+      · exact h.staleLate
   | crash =>
       constructor
       · exact h.one
@@ -247,6 +300,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · exact h.after
       · exact h.live
       · exact h.atMostOne
+      · exact h.slive
+      · exact h.served
+      · exact h.staleLate
   | found id open_ there =>
       have zero := h.intentFirst id open_
       have flight : s.inflight = none := by
@@ -267,6 +323,13 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x _; simp
       · intro x hx; simp at hx; subst hx; exact there
       · simp [zero]
+      · intro x hx; simp at hx
+      · intro x hx _
+        have e := h.before zero _ hx
+        rw [open_] at e
+        cases e
+        exact Or.inr (Or.inl rfl)
+      · exact h.staleLate
   | abandon id open_ gone quiet restarted =>
       have zero := h.intentFirst id open_
       have board : s.board = [] := by
@@ -286,6 +349,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; simp at hx
       · intro x hx; simp at hx
       · exact h.atMostOne
+      · intro x hx; simp at hx
+      · intro x hx; simp [board] at hx
+      · exact h.staleLate
   | withdraw id open_ live =>
       have one := h.after id (Or.inl open_)
       have flight : s.inflight = none := by
@@ -304,8 +370,18 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; simp at hx
       · intro x hx; simp at hx
       · exact h.atMostOne
-  | sign id open_ =>
+      · intro x hx; simp at hx
+      · intro x hx _
+        exfalso
+        simp only [withdrawIn, List.mem_map] at hx
+        obtain ⟨e, he, hee⟩ := hx
+        have := board_one h.board_le live he
+        subst this
+        simp at hee
+      · exact h.staleLate
+  | sign id by_ within open_ =>
       have one := h.after id (Or.inl open_)
+      have lv := h.live id open_
       constructor
       · exact h.one
       · intro x hx; have := h.flight x hx; rw [open_] at this; cases this
@@ -317,16 +393,27 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x _; exact one
       · intro x hx; simp at hx
       · exact h.atMostOne
+      · intro x hx; simp at hx; subst hx; exact lv
+      · intro x hx _
+        have := board_one h.board_le lv hx
+        simp at this; subst this
+        exact Or.inr (Or.inr rfl)
+      · exact h.staleLate
   | fund empty inTime covered =>
-      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne⟩
+      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne,
+        h.slive, fun _ _ hp => by simp at hp, h.staleLate⟩
   | settle funded inTime =>
-      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne⟩
+      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne,
+        h.slive, fun _ _ hp => by simp at hp, h.staleLate⟩
   | refund id open_ funded late =>
-      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne⟩
+      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne,
+        h.slive, fun _ _ hp => by simp at hp, h.staleLate⟩
   | claim =>
-      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne⟩
-  | tick =>
-      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne⟩
+      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne,
+        h.slive, h.served, h.staleLate⟩
+  | tick n =>
+      exact ⟨h.one, h.flight, h.fresh, h.before, h.intentFirst, h.after, h.live, h.atMostOne,
+        h.slive, h.served, fun d hd => Nat.lt_of_lt_of_le (h.staleLate d hd) (Nat.le_add_right _ _)⟩
   | settled id open_ done =>
       have one := h.after id (Or.inr open_)
       have flight : s.inflight = none := by
@@ -344,6 +431,9 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; simp at hx
       · intro x hx; simp at hx
       · exact h.atMostOne
+      · intro x hx; simp at hx
+      · intro x _ hp; simp [done] at hp
+      · exact h.staleLate
   | refunded id open_ done paid =>
       have one := h.after id (Or.inr open_)
       have flight : s.inflight = none := by
@@ -361,8 +451,12 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
       · intro x hx; simp at hx
       · intro x hx; simp at hx
       · exact h.atMostOne
+      · intro x hx; simp at hx
+      · intro x _ hp; simp [done] at hp
+      · exact h.staleLate
   | lapsed id open_ empty late =>
       have one := h.after id (Or.inr open_)
+      have lv := h.slive id open_
       have flight : s.inflight = none := by
         cases hf : s.inflight with
         | none => rfl
@@ -375,9 +469,19 @@ theorem step_inv {k : Terms} {s t : State} (h : Inv s) (step : Step k s t) : Inv
         rw [open_] at hy; cases hy
       · intro hp; exact absurd (show s.posted = 0 from hp) (by omega)
       · intro x hx; simp at hx
-      · intro x hx; simp at hx
-      · intro x hx; simp at hx
+      · intro x _; exact one
+      · intro x hx; simp at hx; subst hx; exact lv
       · exact h.atMostOne
+      · intro x hx; simp at hx
+      · intro x hx _
+        have := board_one h.board_le lv hx
+        simp at this; subst this
+        exact Or.inr (Or.inl rfl)
+      · intro d hd
+        simp only [List.mem_cons] at hd
+        rcases hd with hd | hd
+        · subst hd; exact late
+        · exact h.staleLate d hd
 
 theorem reachable_inv {k : Terms} {usdc eth now : Nat} {s : State}
     (r : Reachable k (initial usdc eth now) s) : Inv s := by
@@ -435,6 +539,82 @@ theorem intent_only_when_covered {k : Terms} {s t : State} (step : Step k s t) {
   | intent _ _ _ _ tokens gas => exact ⟨tokens, gas⟩
   | _ => first | exact absurd after before | simp at after | (simp at after; exact absurd after before)
 
+
+/-- **A live post is served.** Whatever lapses, crashes and restarts happen,
+    a post on the board that no funded, settled or refunded order has
+    answered is the journal's open intent, post or signed order: the desk
+    signs for an offer for it, or follows the order it signed. -/
+theorem live_post_is_served {k : Terms} {usdc eth now : Nat} {s : State}
+    (r : Reachable k (initial usdc eth now) s) {id : Nat} (live : (id, false) ∈ s.board)
+    (empty : s.phase = .empty) :
+    s.open_ = .intent id ∨ s.open_ = .posted id ∨ s.open_ = .signed id :=
+  (reachable_inv r).served id live empty
+
+theorem step_mono {k : Terms} {s t : State} (step : Step k s t) :
+    s.now ≤ t.now ∧ ∀ d ∈ s.stale, d ∈ t.stale := by
+  cases step <;> first
+    | exact ⟨Nat.le_refl _, fun _ hd => hd⟩
+    | exact ⟨Nat.le_add_right _ _, fun _ hd => hd⟩
+    | exact ⟨Nat.le_refl _, fun _ hd => List.mem_cons_of_mem _ hd⟩
+
+/-- **A lapsed order never funds.** Its funding deadline is past now and at
+    every later time, and the vault refuses `fund` past an order's `fundBy`
+    (`NucleusVault3.sol`, `FundingExpired`). So reopening the post never
+    leaves two fundable orders for it: only the order signed last can be. -/
+theorem stale_unfundable {k : Terms} {usdc eth now : Nat} {s t : State}
+    (r : Reachable k (initial usdc eth now) s) (later : Reachable k s t) {d : Nat}
+    (hd : d ∈ s.stale) : d ∈ t.stale ∧ d < t.now := by
+  have base := (reachable_inv r).staleLate d hd
+  induction later with
+  | start => exact ⟨hd, base⟩
+  | next _ step ih =>
+    obtain ⟨m, st⟩ := step_mono step
+    exact ⟨st d ih.1, Nat.lt_of_lt_of_le ih.2 m⟩
+
+/-- **A lapse reopens the post.** An order unfunded past its own deadline
+    leaves the post open, and a later offer for it within the post's
+    deadline is signed for. -/
+theorem lapse_reopens {k : Terms} {s : State} {id : Nat} (open_ : s.open_ = .signed id)
+    (empty : s.phase = .empty) (late : s.orderBy < s.now) :
+    ∃ t, Step k s t ∧ t.open_ = .posted id ∧
+      ∀ by_, by_ ≤ k.fundBy → ∃ u, Step k t u ∧ u.open_ = .signed id ∧ u.orderBy = by_ :=
+  ⟨_, Step.lapsed s id open_ empty late, rfl,
+    fun by_ within => ⟨_, Step.sign _ id by_ within rfl, rfl, rfl⟩⟩
+
+/-! ## Mutant: a lapse that closes the journal
+
+The rule before 2026-11-28: `lapsed` took `.signed id` to `.none`. One
+reachable run (post task 7, sign an order fundable until 50, wait to 60)
+shows the state it leaves breaks `live_post_is_served`: the post is live,
+nothing answered it, and the journal holds nothing. -/
+
+def k₀ : Terms := ⟨40, 0, 100, 200⟩
+
+def signedLate : State :=
+  { open_ := .signed 7, posted := 1, board := [(7, false)], inflight := none, fresh := false,
+    phase := .empty, owed := 0, now := 60, usdc := 40, eth := 0, orderBy := 50, stale := [] }
+
+theorem signedLate_reachable : Reachable k₀ (initial 40 0 0) signedLate := by
+  have r1 := Reachable.next (Reachable.start (k := k₀) (start := initial 40 0 0))
+    (Step.intent _ 7 rfl rfl (by simp [State.onBoard, initial]) (by decide) (by decide))
+  have r2 := Reachable.next r1 (Step.send _ 7 rfl rfl rfl)
+  have r3 := Reachable.next r2 (Step.mine _ 7 rfl)
+  have r4 := Reachable.next r3 (Step.found _ 7 rfl (by simp))
+  have r5 := Reachable.next r4 (Step.sign _ 7 50 (by decide) rfl)
+  have r6 := Reachable.next r5 (Step.tick _ 60)
+  exact r6
+
+theorem mutant_lapseCloses_breaks_live_post_is_served :
+    signedLate.open_ = .signed 7 ∧ signedLate.phase = .empty ∧ signedLate.orderBy < signedLate.now ∧
+    ¬ ((7, false) ∈ ({ signedLate with open_ := .none } : State).board →
+        ({ signedLate with open_ := .none } : State).phase = .empty →
+        ({ signedLate with open_ := .none } : State).open_ = .intent 7 ∨
+        ({ signedLate with open_ := .none } : State).open_ = .posted 7 ∨
+        ({ signedLate with open_ := .none } : State).open_ = .signed 7) := by
+  refine ⟨rfl, rfl, by decide, fun h => ?_⟩
+  have := h (by simp [signedLate]) rfl
+  simp at this
+
 end Nucleus.ProofCommerce.LadderPost
 
 namespace Nucleus.ProofCommerce.LadderPost
@@ -450,4 +630,15 @@ namespace Nucleus.ProofCommerce.LadderPost
 #guard_msgs in #print axioms refund_only_late_and_funded
 /-- info: 'Nucleus.ProofCommerce.LadderPost.intent_only_when_covered' depends on axioms: [propext] -/
 #guard_msgs in #print axioms intent_only_when_covered
+end Nucleus.ProofCommerce.LadderPost
+
+namespace Nucleus.ProofCommerce.LadderPost
+/-- info: 'Nucleus.ProofCommerce.LadderPost.live_post_is_served' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms live_post_is_served
+/-- info: 'Nucleus.ProofCommerce.LadderPost.stale_unfundable' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms stale_unfundable
+/-- info: 'Nucleus.ProofCommerce.LadderPost.lapse_reopens' does not depend on any axioms -/
+#guard_msgs in #print axioms lapse_reopens
+/-- info: 'Nucleus.ProofCommerce.LadderPost.mutant_lapseCloses_breaks_live_post_is_served' depends on axioms: [propext] -/
+#guard_msgs in #print axioms mutant_lapseCloses_breaks_live_post_is_served
 end Nucleus.ProofCommerce.LadderPost

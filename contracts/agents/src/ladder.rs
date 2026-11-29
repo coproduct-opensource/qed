@@ -44,10 +44,10 @@ pub fn route(opens: &[Option<Open>], task: Hash) -> Option<usize> {
         .position(|open| matches!(open, Some(Open::Posted(posted)) if posted.id == task))
 }
 
-/// `expo`: what a row could still be funded for. Its cap while an intent or
-/// a post is open; its cap while a signed order is unfunded and inside its
+/// `expo`: what a row could still be funded for. Its cap while an intent is
+/// open, and while a post or an unfunded signed order is inside the post's
 /// funding window; nothing otherwise (a funded order's deposit has already
-/// left the wallet). `phase` is asked only for a signed order inside its
+/// left the wallet, and past the post's deadline nothing is signed for it). `phase` is asked only for a signed order inside its
 /// window.
 pub fn exposure(
     open: &Option<Open>,
@@ -56,7 +56,9 @@ pub fn exposure(
 ) -> Res<u64> {
     Ok(match open {
         None => 0,
-        Some(Open::Intent(task) | Open::Posted(task)) => task.price,
+        Some(Open::Intent(task)) => task.price,
+        Some(Open::Posted(task)) if now > task.fund_by => 0,
+        Some(Open::Posted(task)) => task.price,
         Some(Open::Signed(task, _)) if now > task.fund_by => 0,
         Some(Open::Signed(task, order)) => match phase(order)? {
             Phase::Empty => task.price,
