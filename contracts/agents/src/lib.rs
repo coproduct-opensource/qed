@@ -24,6 +24,7 @@ pub mod deploy;
 pub mod desk;
 pub mod dpop;
 pub mod http;
+pub mod inbox;
 pub mod iroh_net;
 pub mod job;
 pub mod ladder;

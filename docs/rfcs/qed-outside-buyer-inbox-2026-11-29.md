@@ -121,3 +121,53 @@ signature the buyer made; it cannot sign, fund, withdraw or refund.
 3. `/post` and `/desk/<task>` on the site (browser code for the wallet).
 4. A live test: a post from a fresh wallet that is not on the roster; the
    parties index then shows the first outside poster.
+
+## Step 2 (built, 2026-11-29)
+
+`contracts/agents/src/inbox.rs` is the inbox of one post, event for event
+`Inbox.step`: an offer (already reviewed), a tick, or the buyer's signature
+arriving at a time. Its window is the desk's: it closes with
+`desk::close_at` and picks with `desk::pick`, reviews held offers again at
+the close (an order that no longer leaves `lead` seconds to fund is passed
+over), and discards a window with nothing eligible so the next offer opens
+a new one. `Inbox` has no wallet field and no method that signs. What it
+relays is the buyer's own `PAYMENT-SIGNATURE` header, unchanged.
+
+`read_signature` turns a header into the model's `Sig`. The digest is the
+authorization's nonce, so it is the order's digest. The signer is the
+address the signature recovers to over the authorization the order fixes,
+in the one form the token accepts. The salt is the order's. A header whose
+authorization is not the one its order fixes is refused before the model
+sees it.
+
+Tests (`contracts/agents/src/inbox/tests.rs`, 18):
+
+- every `Inbox.Examples` example, with the model's numbers;
+- mutants I1-I6, each with its switch turned (`Rule`, constructible only
+  in the crate; outside it only `Rule::MODEL` exists);
+- the real path. A fresh buyer key posts and two sellers offer. The
+  buyer's signatures over the dearer order, before the close, and by
+  another key are refused. Its signature over the winner is relayed
+  unchanged and funds the winner once on a fake vault, through the
+  seller's own `admit_header`. A signature with under `lead` seconds left
+  is not relayed, and a tampered authorization is refused.
+
+Two checks were driven red. Without the signer check, `wrong_signer_refused`
+and the real-path test fail. Without the lead check, `late_signature_expires`
+and `a_signature_too_late_to_fund_is_not_relayed` fail.
+
+The Rust differs from the model in one place. `Ctx.saltOf` is total in the
+model; the inbox knows the salt only of the tickets offered to it, and
+refuses a signature over any other digest. That is stricter only for
+digests that also fail `σ.digest = winner` (mutant I3 still relays, because
+its digest was offered).
+
+A second copy, not yet checked: the inbox reuses `close_at` and `pick`, but
+its admit and close transitions restate what `Desk::hold` and `Desk::close`
+do. Nothing compares the two, so a change to the desk's window could leave
+the inbox behind. The fix is one pure window type both use; it is not in
+this step.
+
+Not built yet: the HTTP boundary, with its DPoP proofs and a session bound
+to a wallet signature (no bearer path); web push; the iroh offer intake;
+and `/post` and `/desk/<task>` on the site (step 3). Nothing is deployed.
