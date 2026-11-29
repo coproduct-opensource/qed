@@ -189,6 +189,7 @@ pub fn data(input: &Input, index: &Index, taken_at: u64) -> Value {
             } => {
                 if let Some(o) = orders.get_mut(digest) {
                     o["settledIn"] = json!(l.transaction);
+                    o["settledBlock"] = json!(l.block);
                     o["artifactHash"] = json!(artifact_hash);
                 }
                 if let Some(s) = settled_at.get_mut(digest) {
@@ -321,6 +322,7 @@ pub fn data(input: &Input, index: &Index, taken_at: u64) -> Value {
         "savings": {"model": "proofs/commerce/Savings.lean",
                     "rule": "saving = maximumAmount - amount; 30 % to the referrer the order's salt binds, 20 % divided among the authors of reused lemmas, the rest to the buyer",
                     "authors": "not computed on this page: settlements carry no walked artifact here, so author shares read 0 and their 20 % as the buyer's"},
+        "prices": super::prices::data(&posts),
         "posts": posts,
     })
 }
@@ -436,6 +438,107 @@ fn percent(bps: u64) -> String {
     } else {
         format!("{}.{:02} %", bps / 100, bps % 100)
     }
+}
+
+/// The prices section (proofs/commerce/Prices.lean): what each funded or
+/// settled order paid against its post's cap, per statement and in total.
+pub fn price_blocks(m: &Mainnet, posts: &[Value]) -> Vec<Block> {
+    use super::prices::{by_statement, margin, margin_bps, sales, totals};
+    let s = sales(posts);
+    let tot = totals(&s);
+    let bps = |b: u128| percent(u64::try_from(b).unwrap_or(u64::MAX));
+    let none = || "none".to_owned();
+    let mut out = vec![h2("prices", "Prices")];
+    out.push(para("Losing offers are off chain."));
+    out.push(Block::Table {
+        caption: "Totals; margin is cap minus paid".into(),
+        head: [
+            "Settled",
+            "Paid",
+            "Funded, awaiting proof",
+            "Median margin",
+            "Median blocks to proof",
+        ]
+        .map(String::from)
+        .to_vec(),
+        rows: vec![vec![
+            vec![t(tot.settlements.to_string())],
+            vec![t(usdc(m, tot.settled_units))],
+            vec![t(tot.open.to_string())],
+            vec![t(tot.median_margin_bps.map_or_else(none, bps))],
+            vec![t(tot
+                .median_blocks_to_proof
+                .map_or_else(none, |b| b.to_string()))],
+        ]],
+    });
+    if s.is_empty() {
+        return out;
+    }
+    let rows: Vec<Vec<Line>> = s
+        .iter()
+        .map(|x| {
+            vec![
+                vec![code(short(&x.post))],
+                vec![t(x.phase.clone())],
+                vec![code(short(x.statement.trim_start_matches("0x")))],
+                vec![t(usdc(m, x.cap))],
+                vec![t(usdc(m, x.amount))],
+                vec![t(format!(
+                    "{} ({})",
+                    usdc(m, margin(x.cap, x.amount)),
+                    bps(margin_bps(x.cap, x.amount))
+                ))],
+                vec![t(x.to_fund().map_or_else(String::new, |b| b.to_string()))],
+                vec![t(x.to_proof().map_or_else(String::new, |b| b.to_string()))],
+            ]
+        })
+        .collect();
+    out.push(Block::Table {
+        caption: "Orders, newest first".into(),
+        head: [
+            "Post",
+            "Phase",
+            "Statement (SHA-256)",
+            "Price cap",
+            "Paid",
+            "Margin",
+            "To fund",
+            "To proof",
+        ]
+        .map(String::from)
+        .to_vec(),
+        rows,
+    });
+    let per: Vec<Vec<Line>> = by_statement(&s)
+        .iter()
+        .map(|st| {
+            vec![
+                vec![code(short(st.statement.trim_start_matches("0x")))],
+                vec![t(st.settled.to_string())],
+                vec![t(usdc(m, st.min))],
+                vec![t(usdc(m, st.median))],
+                vec![t(usdc(m, st.max))],
+                vec![t(bps(st.median_margin_bps))],
+            ]
+        })
+        .collect();
+    if !per.is_empty() {
+        out.push(Block::Table {
+            caption: "Per statement".into(),
+            head: [
+                "Statement (SHA-256)",
+                "Settled",
+                "Lowest",
+                "Median",
+                "Highest",
+                "Margin",
+            ]
+            .map(String::from)
+            .to_vec(),
+            rows: per,
+        });
+    }
+    out
 }
 
 /// The promotion's section: what it pays, to whom, and what it has matched.
@@ -586,6 +689,7 @@ pub fn page_from(
     if let Some(p) = m.promotion.as_ref() {
         blocks.extend(promotion_blocks(m, p, &data["promotion"], known));
     }
+    blocks.extend(price_blocks(m, &posts));
     blocks.push(h2("posts", "Posts"));
     let ex = &m.network.explorer;
     let rows: Vec<Vec<Line>> = posts
