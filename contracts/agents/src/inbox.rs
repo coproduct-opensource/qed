@@ -4,8 +4,8 @@
 //! The buyer posts from its own wallet, so the board's poster is the buyer,
 //! and its USDC moves only by an EIP-3009 authorization whose nonce is the
 //! order's digest. The inbox collects the reviewed offers for the post, runs
-//! the desk's window on them (`desk::close_at`, `desk::pick`: the least amount
-//! that still passes review at the close, the earliest of equals), then waits
+//! the desk's window on them (`crate::window`, the one the desk uses: the least
+//! amount that still passes review at the close, the earliest of equals), then waits
 //! for the buyer's signature over that winner and relays it to the seller,
 //! once, while the order can still be funded.
 //!
@@ -18,9 +18,9 @@
 //! Event for event this is `Inbox.step`: an offer (already reviewed), a
 //! tick, or a signature arriving at a time. The model's rule switches are
 //! [`Rule`]; outside tests only [`Rule::MODEL`] can be built.
-use crate::desk::{close_at, pick};
 use crate::prelude::*;
 use crate::relay::transfer::HALF_ORDER;
+use crate::window::{self, Window};
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use nucleus_proof_commerce::{
     Hash,
@@ -53,6 +53,15 @@ pub struct Offer {
     /// The order's own funding deadline.
     pub fund_by: u64,
     pub salt: Hash,
+}
+
+impl window::Held for Offer {
+    fn ticket(&self) -> Hash {
+        self.ticket
+    }
+    fn amount(&self) -> Hash {
+        self.amount
+    }
 }
 
 impl Offer {
@@ -127,8 +136,8 @@ pub const INBOX_SALT: Hash = [0; 32];
 #[derive(Clone, Debug, Default)]
 struct Win {
     now: u64,
-    first: Option<u64>,
-    held: Vec<Offer>,
+    /// The open window (`crate::window`), if one is open.
+    open: Option<Window<Offer>>,
     closed_at: Option<u64>,
     signed: Option<Offer>,
 }
@@ -216,7 +225,7 @@ impl Inbox {
     /// `Inbox.phase`.
     pub fn phase(&self) -> Phase {
         match (&self.win.signed, self.relayed.is_empty()) {
-            (None, _) if self.win.held.is_empty() => Phase::Watching,
+            (None, _) if self.win.open.is_none() => Phase::Watching,
             (None, _) => Phase::Collecting,
             (Some(_), false) => Phase::Relayed,
             (Some(g), true) if self.fundable(g) => Phase::Awaiting,
@@ -231,8 +240,8 @@ impl Inbox {
 
     /// When the open window closes, if one is open.
     pub fn closes_at(&self) -> Option<u64> {
-        match (self.win.first, self.win.closed_at) {
-            (Some(f), None) => Some(close_at(f, self.params.window, self.params.fund_by)),
+        match (&self.win.open, self.win.closed_at) {
+            (Some(w), None) => Some(w.closes_at(self.params.window, self.params.fund_by)),
             _ => None,
         }
     }
@@ -274,23 +283,25 @@ impl Inbox {
     /// with none eligible the window is discarded and the next offer opens a
     /// new one (`Desk::close`).
     fn close(&mut self) {
-        let (Some(first), None) = (self.win.first, self.win.closed_at) else {
-            return;
-        };
-        if close_at(first, self.params.window, self.params.fund_by) > self.win.now {
+        if self.win.closed_at.is_some() {
             return;
         }
-        let eligible: Vec<&Offer> = self.win.held.iter().filter(|o| self.fundable(o)).collect();
-        let amounts: Vec<Hash> = eligible.iter().map(|o| o.amount).collect();
-        match pick(&amounts).and_then(|i| eligible.get(i)) {
-            Some(g) => {
-                self.win.signed = Some((*g).clone());
-                self.win.closed_at = Some(self.win.now);
-            }
-            None => {
-                self.win.first = None;
-                self.win.held.clear();
-            }
+        let Some(open) = self.win.open.take() else {
+            return;
+        };
+        if !open.due(self.win.now, self.params.window, self.params.fund_by) {
+            self.win.open = Some(open);
+            return;
+        }
+        let closed = open.close(|o| if self.fundable(o) { Ok(()) } else { Err(()) });
+        // Nothing eligible: the window is discarded (`open` stays `None`), and
+        // the next offer opens a new one.
+        if let Some((g, ())) = closed
+            .winner
+            .and_then(|i| closed.passing.into_iter().nth(i))
+        {
+            self.win.signed = Some(g);
+            self.win.closed_at = Some(self.win.now);
         }
     }
 
@@ -301,8 +312,13 @@ impl Inbox {
             return;
         }
         let now = self.win.now;
-        self.win.held.push(Offer { arrival: now, ..o });
-        self.win.first.get_or_insert(now);
+        let o = Offer { arrival: now, ..o };
+        match &mut self.win.open {
+            Some(w) => {
+                w.admit(o);
+            }
+            None => self.win.open = Some(Window::open(now, o)),
+        }
     }
 
     /// `Window.eligible`, and the time check of `relayOk` and `phase`: the

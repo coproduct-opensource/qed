@@ -180,6 +180,25 @@ fn phases_follow_the_window() {
     assert_eq!(inbox.relayed()[0].1, 710);
 }
 
+/// `Window.lowest_signed`'s tie through the inbox: B (25 at 200) and C (25
+/// at 300) tie; the earlier, B, is the winner, so the buyer's signature over
+/// C is refused and its signature over B relayed. The inbox and the desk
+/// pick with the same `crate::window`.
+#[test]
+fn a_tie_goes_to_the_earlier_offer() {
+    let es = vec![
+        a_offer(),
+        b_offer(),
+        offer(3, 25, 300, 9000, salt_c(3)),
+        Ev::Tick(700),
+        sig(good(3), 705),
+        sig(good(2), 710),
+    ];
+    let inbox = run(Rule::MODEL, C, es);
+    assert_eq!(inbox.winner().map(|o| o.ticket), Some(w(2)));
+    assert_eq!(relayed(&inbox), vec![w(2)]);
+}
+
 // ---- Mutants: each theorem with one switch turned --------------------------
 
 /// I1, against `inbox_never_signs`.

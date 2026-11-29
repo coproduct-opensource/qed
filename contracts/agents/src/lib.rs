@@ -43,6 +43,7 @@ pub mod support;
 pub mod sweep;
 pub mod tasks;
 pub mod watch;
+pub mod window;
 pub mod worker;
 pub mod world;
 pub mod wrap;

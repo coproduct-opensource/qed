@@ -126,8 +126,8 @@ signature the buyer made; it cannot sign, fund, withdraw or refund.
 
 `contracts/agents/src/inbox.rs` is the inbox of one post, event for event
 `Inbox.step`: an offer (already reviewed), a tick, or the buyer's signature
-arriving at a time. Its window is the desk's: it closes with
-`desk::close_at` and picks with `desk::pick`, reviews held offers again at
+arriving at a time. Its window is the desk's, the one
+`contracts/agents/src/window.rs` (below): it reviews held offers again at
 the close (an order that no longer leaves `lead` seconds to fund is passed
 over), and discards a window with nothing eligible so the next offer opens
 a new one. `Inbox` has no wallet field and no method that signs. What it
@@ -140,7 +140,7 @@ in the one form the token accepts. The salt is the order's. A header whose
 authorization is not the one its order fixes is refused before the model
 sees it.
 
-Tests (`contracts/agents/src/inbox/tests.rs`, 18):
+Tests (`contracts/agents/src/inbox/tests.rs`, 19 with the tie test below):
 
 - every `Inbox.Examples` example, with the model's numbers;
 - mutants I1-I6, each with its switch turned (`Rule`, constructible only
@@ -162,11 +162,24 @@ refuses a signature over any other digest. That is stricter only for
 digests that also fail `σ.digest = winner` (mutant I3 still relays, because
 its digest was offered).
 
-A second copy, not yet checked: the inbox reuses `close_at` and `pick`, but
-its admit and close transitions restate what `Desk::hold` and `Desk::close`
-do. Nothing compares the two, so a change to the desk's window could leave
-the inbox behind. The fix is one pure window type both use; it is not in
-this step.
+One window, 2026-11-29. Step 2 first landed with a second copy: the inbox
+reused `close_at` and `pick` but restated what `Desk::hold` and
+`Desk::close` do, and nothing compared the two. Now both drive
+`contracts/agents/src/window.rs`: `Window<H>` opens at its first offer,
+holds offers in arrival order (the same order offered again keeps its first
+arrival), is due at `closeAt`, and closes by reviewing every held offer with
+the caller's review (the desk's full review, the inbox's funding-time
+check) and picking the least that passes, the earliest of equals. What
+follows a close stays each caller's: the desk signs and answers every held
+offer, the inbox waits for the buyer. `window/tests.rs` replays the
+`Window.Examples`. Breaking the tie rule in the shared `pick` fails the
+desk's `a_window_reviews_again_at_the_close_and_breaks_ties_by_arrival`,
+the inbox's `a_tie_goes_to_the_earlier_offer`, and three window tests.
+
+Merging the two showed one difference. The desk holds the same order
+offered twice once, at its first arrival; the inbox, like `Window.lean`'s
+`admit`, held it twice. Neither was a bug: the repeat has the same amount
+and arrives later, so the pick is the same. The inbox now holds it once.
 
 Not built yet: the HTTP boundary, with its DPoP proofs and a session bound
 to a wallet signature (no bearer path); web push; the iroh offer intake;

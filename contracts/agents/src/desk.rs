@@ -400,34 +400,21 @@ enum Answered {
     Refused(u16, String),
 }
 
-/// A post's open offer window (`Window.St`), from its first offer that
-/// passed review. Held offers are in arrival order. A window is removed at
-/// its close; what each held offer got is kept in `Desk::answers`.
-#[derive(Debug)]
-struct Window {
-    first: u64,
-    held: Vec<Held>,
-}
-
-/// `Window.closeAt`: `W` after the first offer, or the post's funding
-/// deadline if that is sooner.
-pub fn close_at(first: u64, window: u64, fund_by: u64) -> u64 {
-    first.saturating_add(window).min(fund_by)
-}
-
-/// `Window.pick`: the index of the least amount, the earliest of equals.
-/// Amounts are big-endian words of equal length, so byte order is numeric
-/// order.
-pub fn pick(amounts: &[Hash]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (i, a) in amounts.iter().enumerate() {
-        match best {
-            Some(b) if amounts.get(b).is_some_and(|x| x <= a) => {}
-            _ => best = Some(i),
-        }
+impl crate::window::Held for Held {
+    fn ticket(&self) -> Hash {
+        self.ticket
     }
-    best
+    fn amount(&self) -> Hash {
+        self.amount
+    }
 }
+
+/// A post's open offer window (`crate::window`, `Window.St`), from its
+/// first offer that passed review. A window is removed at its close; what
+/// each held offer got is kept in `Desk::answers`.
+type Window = crate::window::Window<Held>;
+
+pub use crate::window::{close_at, pick};
 
 /// What a seller's offer got from a desk collecting offers in a window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -693,22 +680,24 @@ impl Desk {
         self.struck(&offered.order().seller, Some(&seller_key), now)?;
         let ticket = vault::digest(&self.deployment, offered.order());
         let amount = offered.order().amount;
-        let win = self.windows.entry(id.to_owned()).or_insert_with(|| Window {
-            first: now,
-            held: Vec::new(),
-        });
-        if !win.held.iter().any(|h| h.ticket == ticket) {
-            win.held.push(Held {
-                ticket,
-                amount,
-                header: header.to_owned(),
-                seller_key,
-                named_seller: named_seller(header),
-            });
-        }
+        let held = Held {
+            ticket,
+            amount,
+            header: header.to_owned(),
+            seller_key,
+            named_seller: named_seller(header),
+        };
+        let win = match self.windows.entry(id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let win = e.into_mut();
+                win.admit(held);
+                win
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Window::open(now, held)),
+        };
         Ok(Ticket {
             ticket,
-            closes_at: close_at(win.first, w, fund_by),
+            closes_at: win.closes_at(w, fund_by),
         })
     }
 
@@ -721,7 +710,7 @@ impl Desk {
             .windows
             .iter()
             .filter(|(id, win)| match self.tasks.get(*id) {
-                Some(State::Posted(posted)) => now >= close_at(win.first, w, posted.task.fund_by),
+                Some(State::Posted(posted)) => win.due(now, w, posted.task.fund_by),
                 // Withdrawn or otherwise no longer open: nothing to sign.
                 _ => true,
             })
@@ -740,28 +729,25 @@ impl Desk {
         let Some(win) = self.windows.remove(id) else {
             return;
         };
-        let mut passing: Vec<(Held, Offered)> = Vec::new();
-        let mut answers: Vec<(Held, Result<String, Refused>)> = Vec::new();
-        for h in win.held {
-            let review = match self.tasks.get(id) {
-                Some(State::Posted(posted)) => posted.review(
-                    &self.deployment,
-                    &self.domain,
-                    address_of(&self.wallet),
-                    &h.header,
-                    now,
-                    &self.bases,
-                ),
-                Some(_) => Err(Refused::NotOpen),
-                None => Err(Refused::Unknown),
-            };
-            match review {
-                Ok(offered) => passing.push((h, offered)),
-                Err(refused) => answers.push((h, Err(refused))),
-            }
-        }
-        let amounts: Vec<Hash> = passing.iter().map(|(h, _)| h.amount).collect();
-        let winner = pick(&amounts);
+        let closed = win.close(|h| match self.tasks.get(id) {
+            Some(State::Posted(posted)) => posted.review(
+                &self.deployment,
+                &self.domain,
+                address_of(&self.wallet),
+                &h.header,
+                now,
+                &self.bases,
+            ),
+            Some(_) => Err(Refused::NotOpen),
+            None => Err(Refused::Unknown),
+        });
+        let mut answers: Vec<(Held, Result<String, Refused>)> = closed
+            .refused
+            .into_iter()
+            .map(|(h, r)| (h, Err(r)))
+            .collect();
+        let (winner, passing) = (closed.winner, closed.passing);
+        let passed = passing.len();
         for (i, (h, offered)) in passing.into_iter().enumerate() {
             if Some(i) == winner {
                 let result = self.release(id, offered, Some(h.seller_key));
@@ -769,7 +755,7 @@ impl Desk {
                     println!(
                         "buyer: window for task {id} closed at {now}; signed for order {}, the least of {} offers that passed review again",
                         hex(&h.ticket),
-                        amounts.len()
+                        passed
                     );
                 }
                 answers.push((h, result));
@@ -833,12 +819,12 @@ impl Desk {
         else {
             return unknown();
         };
-        match win.held.iter().find(|h| h.ticket == ticket) {
+        match win.held().iter().find(|h| h.ticket == ticket) {
             Some(h) if h.seller_key == seller_key => Reply::text(
                 202,
                 &json!({
                     "ticket": hex(&ticket),
-                    "closesAt": close_at(win.first, w, posted.task.fund_by),
+                    "closesAt": win.closes_at(w, posted.task.fund_by),
                 })
                 .to_string(),
             ),
