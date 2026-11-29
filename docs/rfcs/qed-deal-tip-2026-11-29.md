@@ -113,7 +113,7 @@ Sources are web search results from 2026-11-29. Several are secondary
 
 | option | trust model | Rust verifier | in a zkVM | license / maturity |
 |---|---|---|---|---|
-| **TLSNotary** (MPC-TLS, notary-signed presentation) | A notary takes part in the TLS session; an offline presentation inherits trust in that notary. An interactive mode has no notary, but the verifier must be online during the session. | Yes. `Presentation::verify` is in the `tlsn` crates (Rust). | Reported running inside SP1 at about 30M cycles (a third-party project). vlayer runs web proofs on RISC Zero. | MIT / Apache-2.0. Pre-1.0: the roadmap puts 1.0 and crates.io publishing in H2 2026. |
+| **TLSNotary** (MPC-TLS, notary-signed presentation) | A notary takes part in the TLS session; an offline presentation inherits trust in that notary. An interactive mode has no notary, but the verifier must be online during the session. | Yes. `Presentation::verify` is in the `tlsn` crates (Rust). | Measured in the RISC Zero executor on 2026-11-29: about 18M cycles to verify one presentation (see "Measurement" below). Also reported running inside SP1 at about 30M cycles (a third-party project). vlayer runs web proofs on RISC Zero. | MIT / Apache-2.0. Pre-1.0: the roadmap puts 1.0 and crates.io publishing in H2 2026. |
 | **vlayer** web proofs | TLSNotary underneath. vlayer runs its own notary, which "needs to be trusted". | Solidity verifier over a RISC Zero proof | Yes, by design (RISC Zero). | Live since 2025. The notary roadmap was not found. |
 | **Reclaim** | Proxy witnesses, chosen at random and backed by economic incentives. The target server can detect the proxy. | Not found | Not found | Not checked |
 | **Opacity** | TLSNotary MPC, with notaries in a TEE (SGX) and EigenLayer economic security | Not found | Not found | Not checked |
@@ -154,6 +154,68 @@ the page, chosen after the review below.
 - **History:** our own attested index, with its span stated.
 - **Retailer:** one that discounts on the page with no code. Tips reveal the
   sale page's address, not a code.
+
+## Measurement: verifying a presentation in the RISC Zero executor, 2026-11-29
+
+**What was measured.** The cycle count of `Presentation::verify` from
+`tlsn-attestation`, run as a RISC Zero guest in the **executor only**. No
+proof was generated, so proving time and proving hardware were not measured.
+The input was tlsn's own notary-signed fixture,
+`crates/attestation/tests/fixtures/presentation.bin` (5,394 bytes,
+sha256 `cb9b3bef…37e5b6`), with secp256k1 notary signatures and a 145-byte
+revealed response. tlsn's CI verifies this fixture with no OS randomness
+(`no_syscall_verify.rs`). We did not produce a presentation of our own page.
+
+**Versions.**
+- tlsn `v0.1.0-beta.1` (commit `40a069565a2eaecbb5e691dbc634be20e8498daf`).
+- risc0-zkvm 3.1.0, r0vm 3.1.0, cargo-risczero 3.1.0, and the risc0 Rust
+  toolchain 1.97.0.
+- The C toolchain `riscv32-unknown-elf-gcc` from rzup's cpp 2024.1.5.
+- An n2-standard-8 spot VM; the run took about ten minutes in all.
+
+**Results**
+
+| build | deserialize | verify | user cycles | segments (po2) | total cycles with padding | executor time |
+|---|---|---|---|---|---|---|
+| plain crates | 87,286 | 23,404,623 | 24,306,752 | 25 (24 × 2^20, 1 × 2^19) | 25,690,112 | 440 ms |
+| RISC Zero accelerated `k256`, `p256`, `sha2`, `crypto-bigint` | 87,286 | 18,042,647 | 18,944,751 | 20 (19 × 2^20, 1 × 2^15) | 19,955,712 | 342 ms |
+
+The same verification runs natively in about 0.37 ms. The accelerated build
+cuts the verify step by 23 %. The remaining cost is mostly code with no
+precompile: the certificate-chain and handshake checks in `ring` (C) and
+the BLAKE3 commitments. We did not profile further.
+
+**What it took to build.** `tlsn-core` needs `rustls-webpki` with its `ring`
+feature, and `tlsn-tls-core` uses `ring` directly. With risc0's defaults,
+`ring 0.17.14`'s C code does not compile for `riscv32im`
+(`unknown type name 'crypto_word_t'`). The risc0 bare-metal GCC does not
+define `__ILP32__`, so ring's `target.h` selects neither `OPENSSL_32_BIT`
+nor `OPENSSL_64_BIT`. It compiles with
+
+```
+CC_riscv32im_risc0_zkvm_elf=<rzup cpp>/bin/riscv32-unknown-elf-gcc
+CFLAGS_riscv32im_risc0_zkvm_elf="-march=rv32im -nostdlib -D__ILP32__"
+RISC0_FEATURE_bigint2=""        # only for the accelerated build
+```
+
+Setting `CFLAGS` makes `risc0-build` 3.0.7 leave the C toolchain alone, and
+with it the `RISC0_FEATURE_bigint2` signal that the accelerated crates need,
+so that variable is set by hand. The accelerated build also needs the
+`unstable` feature on `risc0-zkvm` (guest and host) and on `risc0-build`.
+The patches are pinned by tag: `k256/v0.13.4-risczero.1`,
+`p256/v0.13.2-risczero.1`, `sha2-v0.10.9-risczero.0` and
+`crypto-bigint v0.5.5-risczero.0`. A ring built this way has not been
+audited for the guest; that belongs to step 3's audit.
+
+**Proving cost, estimated, not measured.** Boundless, RISC Zero's proving
+market, says its median market-clearing price is under $0.04 per billion
+cycles. That is Boundless's own figure, undated beyond its blog posts.
+At about 20M cycles, the proof of one presentation check would cost about
+$0.0008 at that price, before any other work in the guest (the claim
+predicate, the hash check, the journal) and before on-chain verification
+gas.
+([Boundless: the real economics of proving](https://boundless.network/blog/real-economics-of-proving),
+[Boundless network update](https://boundless.network/blog/boundless-network-update))
 
 ## The vault: no new contract needed
 
