@@ -1775,6 +1775,83 @@ fn a_funded_row_does_not_stop_another_rows_restart() {
     assert_eq!((w.posts_ever, w.paid, w.withdrawals), (2, 40, 1));
 }
 
+/// 2026-11-29, 04:49 UTC: `upgrade-ladder --withdraw S0007` withdrew the
+/// post of S0007's refunded order and started the desk without S0007's row.
+/// The vault still records S0007's deposit, which only S0007's journal
+/// signed, so every restart stopped on rule 8 and systemd gave up at 04:59.
+/// A row whose journal has ended stays on the desk as a retired row: at
+/// start it is stepped once, stops at its limit, and posts, signs and pays
+/// nothing; its journal keeps explaining its deposit.
+#[test]
+fn a_withdrawn_rows_journal_keeps_explaining_its_deposit() {
+    let world = desk_chain(110);
+    let (path1, path7, s0001) = (scratch(), scratch(), scratch());
+    // S0007 funded, never delivered, refunded by the desk: the night's run.
+    {
+        let (j1, j7) = (open(&path1), open(&path7));
+        let mut rows = vec![
+            (Fake::new(&world, &j1), one_shot(40)),
+            (Fake::new(&world, &j7), one_shot(30)),
+        ];
+        let watch = j7.clone();
+        let _ = run_desk(&world, &mut rows, |world| {
+            if answer_and_fund(world, &watch).is_some() {
+                return Err("funded".into());
+            }
+            Ok(())
+        });
+        assert_eq!(world.borrow().deposits.len(), 1);
+    }
+    // S0001's journal as the host held it: posted, its checkpoint before
+    // S0007's deposit (block 63,588,597 against 63,596,056).
+    std::fs::copy(&path1, &s0001).unwrap();
+    {
+        let (j1, j7) = (open(&path1), open(&path7));
+        let mut rows = vec![
+            (Fake::new(&world, &j1), one_shot(40)),
+            (Fake::new(&world, &j7), one_shot(30)),
+        ];
+        let watch = j7.clone();
+        let _ = run_desk(&world, &mut rows, |_| {
+            if watch.lock().unwrap().ledger().refunded == 1 {
+                return Err("killed".into());
+            }
+            Ok(())
+        });
+        assert_eq!(j7.lock().unwrap().ledger().refunded, 1);
+    }
+    let path1 = s0001;
+    // `task-withdraw S0007` beside S0001, as the upgrade ran it.
+    {
+        let (j1, j7) = (open(&path1), open(&path7));
+        close_beside(&j7, &[j1], &mut Fake::new(&world, &j7)).unwrap();
+        let ledger = j7.lock().unwrap().ledger().clone();
+        assert_eq!((ledger.refunded, ledger.open.is_none()), (1, true));
+    }
+    let posts = world.borrow().posts_ever;
+    let (j1, j7) = (open(&path1), open(&path7));
+    // The upgrade's desk: S0001 alone. Rule 8 refuses it (the outage).
+    let error = attribute_all(std::slice::from_ref(&j1), &mut Fake::new(&world, &j1)).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<Irreconcilable>(),
+            Some(Irreconcilable::UnknownDeposit(_))
+        ),
+        "{error}"
+    );
+    // S0007 kept as a retired row: the union explains the deposit, and
+    // S0007's first step stops at its refund limit without posting.
+    attribute_all(&[j1, j7.clone()], &mut Fake::new(&world, &j7)).unwrap();
+    let next = step(one_shot(30), &j7, &mut Fake::new(&world, &j7), true, 0).unwrap();
+    assert!(matches!(next, Next::Stop(Stop::Refunds)), "{next:?}");
+    let ledger = j7.lock().unwrap().ledger().clone();
+    assert_eq!(
+        (ledger.refunded, ledger.posted, ledger.open.is_none()),
+        (1, 1, true)
+    );
+    assert_eq!(world.borrow().posts_ever, posts);
+}
+
 /// A deposit no row signed for still stops the whole desk: it is the
 /// wallet's, not a row's.
 #[test]
