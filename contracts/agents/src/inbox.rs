@@ -31,6 +31,8 @@ use nucleus_proof_commerce::{
 #[cfg(test)]
 mod tests;
 
+pub mod serve;
+
 /// `Window.Params`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
