@@ -3,6 +3,7 @@
 //! the process could not.
 //!
 //!   nucleus-buyer post-tasks    DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json [OUT_DIR TASK.json]...
+//!   nucleus-buyer post-tasks --plan DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json ...  (reads only; prints every effect)
 //!   nucleus-buyer task-withdraw DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json [OUT_DIR TASK.json]...
 //!   nucleus-buyer task-refund   DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json [OUT_DIR TASK.json]...
 //!
@@ -424,7 +425,11 @@ fn ledger_of(journal: &Shared) -> Res<bounty::Ledger> {
 /// row ended in a settlement whose artifact the Lean checker accepted; any
 /// other end is each row's typed `Stop` or error.
 pub fn post_tasks(args: &[String]) -> Res<()> {
-    let ([deployment, board_address, keyfile, bind], pairs) = split("post-tasks", args)?;
+    let (planned, args) = take_plan(args);
+    let ([deployment, board_address, keyfile, bind], pairs) = split("post-tasks", &args)?;
+    if planned {
+        return plan(&deployment, &board_address, &keyfile, &pairs);
+    }
     let mut rows = desk(
         &deployment,
         &board_address,
@@ -492,6 +497,193 @@ pub fn post_tasks(args: &[String]) -> Res<()> {
         ([Ok(stop)], false) => Err(Box::new(stop.clone())),
         _ => Err(unsettled.join("; ").into()),
     }
+}
+
+/// `--plan` anywhere in the arguments, and the arguments without it.
+fn take_plan(args: &[String]) -> (bool, Vec<String>) {
+    let rest: Vec<String> = args.iter().filter(|a| *a != "--plan").cloned().collect();
+    (rest.len() != args.len(), rest)
+}
+
+/// What `post-tasks --plan` read. Every field is a read; nothing here can write.
+pub struct PlanFacts {
+    pub board: Address,
+    pub buyer: Address,
+    /// The buyer's token balance, in token units.
+    pub wallet: u64,
+    /// The buyer's ether in wei, and the wei per gas a send would offer now.
+    pub ether: u128,
+    pub gas_price: u128,
+    /// Each row's journal as replayed, or `None` where none exists yet.
+    pub journals: Vec<Option<bounty::Ledger>>,
+}
+
+/// Each row's journal, replayed from its bytes. A journal that does not exist
+/// stays absent and its `OUT_DIR` is not created: `Journal::open` would write
+/// its `opened` line, which is the run's first effect, not the plan's.
+pub fn journal_states(rows: &[(Spec, PathBuf)]) -> Res<Vec<Option<bounty::Ledger>>> {
+    rows.iter()
+        .map(
+            |(_, out)| match fs::read_to_string(out.join("journal.jsonl")) {
+                Ok(text) if !text.is_empty() => Ok(Some(bounty::replay(&text)?)),
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+        )
+        .collect()
+}
+
+/// Token units (6 decimals) as a decimal string.
+fn tokens(units: u64) -> String {
+    format!("{}.{:06}", units / 1_000_000, units % 1_000_000)
+}
+
+/// The first check that would stop a row before its post, by the run's own
+/// predicates (`bounty::step`): the post limit, then the wallet, then the gas.
+pub fn first_stop(
+    spec: &Spec,
+    others: u64,
+    journal: Option<&bounty::Ledger>,
+    f: &PlanFacts,
+) -> Option<String> {
+    let limits = limits(spec);
+    if let Some(ledger) = journal {
+        if ledger.open.is_some() {
+            return Some("none: the journal holds an open post, which the run resumes".into());
+        }
+        if limits.posts.is_some_and(|most| ledger.posted >= most) {
+            return Some(Stop::PostLimit.to_string());
+        }
+    }
+    if !ladder::covered(limits.price, others, f.wallet) {
+        return Some(Stop::Wallet.to_string());
+    }
+    let need = limits
+        .gas
+        .unwrap_or(0)
+        .saturating_mul(f.gas_price)
+        .saturating_mul(bounty::GAS_HEADROOM);
+    (f.ether < need).then(|| {
+        Stop::Gas {
+            have: f.ether,
+            need,
+        }
+        .to_string()
+    })
+}
+
+/// Every effect `post-tasks` would take for `rows`, and the first check that
+/// would stop each row, from reads alone.
+pub fn plan_text(rows: &[(Spec, PathBuf)], f: &PlanFacts) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let total: u64 = rows.iter().map(|(spec, _)| spec.maximum).sum();
+    let _ = writeln!(
+        s,
+        "plan: post-tasks on board 0x{} for buyer 0x{}; nothing below is written, posted or sent",
+        hex(&f.board),
+        hex(&f.buyer)
+    );
+    let _ = writeln!(
+        s,
+        "plan: wallet {} tokens; {} wei of ether at {} wei per gas",
+        tokens(f.wallet),
+        f.ether,
+        f.gas_price
+    );
+    for ((spec, out), journal) in rows.iter().zip(&f.journals) {
+        let p = &spec.policy;
+        let path = out.join("journal.jsonl");
+        let _ = writeln!(s, "row {}:", spec.name);
+        match journal {
+            None => {
+                let _ = writeln!(
+                    s,
+                    "  journal {}: absent; the run creates it, journals `opened`, then the intent before the post",
+                    path.display()
+                );
+            }
+            Some(ledger) => {
+                let _ = writeln!(
+                    s,
+                    "  journal {}: posted {}, settled {}, refunded {}, spent {}, open post: {}",
+                    path.display(),
+                    ledger.posted,
+                    ledger.settled,
+                    ledger.refunded,
+                    tokens(ledger.spent),
+                    if ledger.open.is_some() { "yes" } else { "no" }
+                );
+            }
+        }
+        let _ = writeln!(
+            s,
+            "  post: policy 0x{} (claim {}, axioms [{}], artifacts up to {} bytes, statement sha256 {}), program 0x{}, cap {} tokens, funding {} s, delivery {} s",
+            hex(&p.hash()),
+            p.claim,
+            p.permitted_axioms.join(", "),
+            p.maximum_artifact_bytes,
+            hex(&p.statement_sha256),
+            hex(&spec.program),
+            tokens(spec.maximum),
+            spec.funding_window,
+            spec.delivery_window
+        );
+        let others = total - spec.maximum;
+        let gas = limits(spec).gas.unwrap_or(0);
+        let _ = writeln!(
+            s,
+            "  funding: cap {} + the other rows' caps {} against the wallet's {}; gas: {} units x {} wei x {} = {} wei against {}",
+            tokens(spec.maximum),
+            tokens(others),
+            tokens(f.wallet),
+            gas,
+            f.gas_price,
+            bounty::GAS_HEADROOM,
+            gas.saturating_mul(f.gas_price)
+                .saturating_mul(bounty::GAS_HEADROOM),
+            f.ether
+        );
+        let _ = writeln!(
+            s,
+            "  the run: {}",
+            match first_stop(spec, others, journal.as_ref(), f) {
+                None => "posts".to_owned(),
+                Some(stop) => format!("stops before posting ({stop})"),
+            }
+        );
+    }
+    s
+}
+
+/// `post-tasks --plan`: the task files checked as the run checks them, the
+/// board, the key file, the wallet, the gas and each journal READ, and every
+/// effect printed. No node is started, no journal opened or created, no key
+/// file written (`Keys::read`), nothing sent.
+fn plan(deployment: &str, board_address: &str, keyfile: &str, pairs: &[String]) -> Res<()> {
+    let rows = read_rows(deployment, pairs)?;
+    let world = World::read(deployment)?;
+    let board = crate::board::Board {
+        chain: world.chain.clone(),
+        address: address_arg(board_address)?,
+    };
+    if board.vault()? != world.deployment.vault {
+        return Err("the board is for another vault than this deployment's".into());
+    }
+    let buyer = crate::support::Keys::read(keyfile)?.address();
+    let wallet = u64::try_from(world.balance(buyer)?)
+        .map_err(|_| "the wallet's token balance does not fit 64 bits")?;
+    let facts = PlanFacts {
+        board: board.address,
+        buyer,
+        wallet,
+        ether: world.chain.balance(buyer)?,
+        gas_price: bounty::offered_gas_price(&world.chain)?,
+        journals: journal_states(&rows)?,
+    };
+    print!("{}", plan_text(&rows, &facts));
+    Ok(())
 }
 
 /// `task-withdraw`: withdraw the first row's post if nobody was signed for
@@ -563,6 +755,96 @@ mod tests {
     }
     fn statement() -> Vec<u8> {
         b"{\"meta\":1}\n".to_vec()
+    }
+
+    fn facts(wallet: u64, ether: u128) -> PlanFacts {
+        PlanFacts {
+            board: [0xb0; 20],
+            buyer: [0xbb; 20],
+            wallet,
+            ether,
+            gas_price: 1_000,
+            journals: vec![None],
+        }
+    }
+
+    /// `post-tasks --plan` reads each row's journal and writes nothing: an
+    /// absent `OUT_DIR` stays absent and an existing journal keeps its bytes.
+    /// Driven red 2026-12-01 by creating the row's directory first, as the run's
+    /// `desk` does: "the plan created a row's OUT_DIR".
+    #[test]
+    fn a_plan_reads_journals_and_creates_nothing() {
+        let root = std::env::temp_dir().join(format!("qed-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("kept")).unwrap();
+        fs::write(root.join("kept/journal.jsonl"), "").unwrap();
+        let spec = Spec::parse(&file(), statement()).unwrap();
+        let rows = vec![
+            (spec.clone(), root.join("absent")),
+            (spec, root.join("kept")),
+        ];
+        assert_eq!(journal_states(&rows).unwrap().len(), 2);
+        assert!(
+            !root.join("absent").exists(),
+            "the plan created a row's OUT_DIR"
+        );
+        assert_eq!(fs::read(root.join("kept/journal.jsonl")).unwrap(), b"");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The plan names the post's terms and the first check that would stop the
+    /// run, by the run's own predicates (`ladder::covered`, the gas headroom).
+    #[test]
+    fn the_plan_names_every_effect_and_the_runs_first_stop() {
+        let spec = Spec::parse(&file(), statement()).unwrap();
+        let rows = vec![(spec.clone(), PathBuf::from("/out/t"))];
+        let gas = LADDER_GAS * 1_000 * bounty::GAS_HEADROOM;
+        let ok = plan_text(&rows, &facts(2_000_000, gas));
+        assert!(
+            ok.contains(&format!("policy 0x{}", hex(&spec.policy.hash()))),
+            "{ok}"
+        );
+        assert!(ok.contains("artifacts up to 90000 bytes"), "{ok}");
+        assert!(ok.contains("cap 2.000000 tokens"), "{ok}");
+        assert!(ok.contains("journal /out/t/journal.jsonl: absent"), "{ok}");
+        assert!(ok.contains("the run: posts"), "{ok}");
+        let short = plan_text(&rows, &facts(1_999_999, gas));
+        assert!(
+            short.contains(&format!("stops before posting ({})", Stop::Wallet)),
+            "{short}"
+        );
+        let dry = plan_text(&rows, &facts(2_000_000, gas - 1));
+        assert!(
+            dry.contains(&format!(
+                "stops before posting ({})",
+                Stop::Gas {
+                    have: gas - 1,
+                    need: gas
+                }
+            )),
+            "{dry}"
+        );
+    }
+
+    /// `--plan` is taken out of the arguments wherever it stands; without it
+    /// `post-tasks` takes the run's path, unchanged.
+    #[test]
+    fn plan_is_a_flag_and_its_absence_is_the_run() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (planned, rest) = take_plan(&args(&[
+            "d",
+            "--plan",
+            "b",
+            "k",
+            "0.0.0.0:0",
+            "o",
+            "t.json",
+        ]));
+        assert!(planned);
+        assert_eq!(rest, args(&["d", "b", "k", "0.0.0.0:0", "o", "t.json"]));
+        let (planned, rest) = take_plan(&args(&["d", "b", "k", "0.0.0.0:0", "o", "t.json"]));
+        assert!(!planned);
+        assert_eq!(rest.len(), 6);
     }
 
     #[test]

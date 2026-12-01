@@ -950,6 +950,18 @@ const POLL: u64 = 15;
 /// posting: the withdrawal or refund it pays for may be sent up to 16 days
 /// later, and a sender holds gas limit × price up front.
 pub const GAS_HEADROOM: u128 = 2;
+
+/// What `Chain::send` offers per gas: the node's price plus 5 %. One reader for the run's gas
+/// check and `post-tasks --plan`'s, so the plan cannot report a check the run does not make.
+pub(crate) fn offered_gas_price(chain: &Chain) -> Res<u128> {
+    Ok(chain
+        .rpc("eth_gasPrice", json!([]))?
+        .as_str()
+        .and_then(|text| u128::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+        .ok_or("eth_gasPrice: a quantity expected")?
+        .saturating_mul(21)
+        / 20)
+}
 /// Seconds before a step that failed transiently runs again: doubled after
 /// each failure in a row, up to the most (R-2).
 const RETRY_FIRST: u64 = 15;
@@ -1708,17 +1720,7 @@ impl Market for Live {
         units(self.hub.world.balance(self.hub.keys.address())?)
     }
     fn ether(&mut self) -> Res<(u128, u128)> {
-        // What `Chain::send` offers per gas: the node's price plus 5 %.
-        let price = self
-            .hub
-            .world
-            .chain
-            .rpc("eth_gasPrice", json!([]))?
-            .as_str()
-            .and_then(|text| u128::from_str_radix(text.trim_start_matches("0x"), 16).ok())
-            .ok_or("eth_gasPrice: a quantity expected")?
-            .saturating_mul(21)
-            / 20;
+        let price = offered_gas_price(&self.hub.world.chain)?;
         Ok((
             self.hub.world.chain.balance(self.hub.keys.address())?,
             price,

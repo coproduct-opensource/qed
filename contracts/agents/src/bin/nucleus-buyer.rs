@@ -5,6 +5,9 @@
 //! `nucleus-buyer post-tasks DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json [OUT_DIR TASK.json]...`
 //!   posts each row's task once, journaled in its OUT_DIR, and follows every row
 //!   to its end on one desk and one node (`tasks.rs`, `ladder.rs`).
+//!   With `--plan` anywhere: reads the task files, board, key file, wallet, gas
+//!   and journals, prints every effect and the first check that would stop each
+//!   row, and writes, starts and sends nothing.
 //! `nucleus-buyer task-withdraw DEPLOYMENT BOARD KEYFILE BIND OUT_DIR TASK.json [OUT_DIR TASK.json]...`
 //!   withdraws the first row's post if nobody was signed for it; the other
 //!   rows' journals are read for rule 8.
