@@ -297,3 +297,71 @@ fn mutant_read_time_breaks_monotone() {
     assert_ne!(read_time(&later())[..2], read_time(&both())[..]);
     assert_eq!(records(&M, &later())[..2], records(&M, &both())[..]);
 }
+
+/// A desk's `paid` line for `share` of record `r`, as `share_json` writes it.
+fn paid(r: &Record, role: &str, party: &[u8], amount: u128) -> PayoutInput {
+    let code = u8::from(role == "author");
+    PayoutInput {
+        order: crate::market::hx(&r.digest),
+        role: role.into(),
+        party: crate::market::hx(party),
+        amount: amount.to_string(),
+        nonce: crate::market::hx(&payout_nonce(&r.digest, code, party, amount)),
+        transaction: Some(format!("0x{}", "ab".repeat(32))),
+    }
+}
+
+/// A listed payout is shown as the split's only when its nonce recomputes and
+/// it is the share the order's split owes, to that party, in that amount.
+/// Driven red 2026-12-01 by `check_payout` returning `Matches` before the
+/// split comparison: the third and fourth cases then read "matches".
+#[test]
+fn a_payout_is_checked_against_the_orders_split() {
+    // `both`: the second trade reuses a lemma the first introduced, so it has an author.
+    let mut r = records(&M, &both()).pop().unwrap();
+    let referrer = [0xf0; 20];
+    r.referrer = Some(crate::market::hx(&referrer));
+    let author = &n(AUTHOR_A)[12..];
+    // `both_records`: referrer 4.5, one author 3.
+    assert_eq!(
+        check_payout(&r, &paid(&r, "referrer", &referrer, 4_500_000)),
+        PayoutCheck::Matches
+    );
+    assert_eq!(
+        check_payout(&r, &paid(&r, "author", author, usdc(3))),
+        PayoutCheck::Matches
+    );
+    // Another amount, or another party, is not a share this split owes.
+    assert_eq!(
+        check_payout(&r, &paid(&r, "referrer", &referrer, 4_500_001)),
+        PayoutCheck::NotTheSplit
+    );
+    assert_eq!(
+        check_payout(&r, &paid(&r, "referrer", &[0xee; 20], 4_500_000)),
+        PayoutCheck::NotTheSplit
+    );
+    // A nonce that is not the desk's for these fields.
+    let mut forged = paid(&r, "referrer", &referrer, 4_500_000);
+    forged.nonce = crate::market::hx(&[0x11; 32]);
+    assert_eq!(check_payout(&r, &forged), PayoutCheck::NonceDiffers);
+    // The buyer's share is never paid out: no such role.
+    assert_eq!(
+        check_payout(&r, &paid(&r, "buyer", &referrer, 7_500_000)),
+        PayoutCheck::NotTheSplit
+    );
+}
+
+/// The desk's nonce, recomputed: `payout::nonce` in `contracts/agents` over
+/// the same fields (a fixed vector, so a change on either side is red).
+#[test]
+fn the_payout_nonce_is_the_desks() {
+    let got = payout_nonce(&[1; 32], 0, &[2; 20], 3);
+    let mut bytes = b"NucleusSavingsPayoutV1".to_vec();
+    bytes.extend_from_slice(&[1; 32]);
+    bytes.push(0);
+    bytes.extend_from_slice(&[2; 20]);
+    let mut amount = [0u8; 32];
+    amount[31] = 3;
+    bytes.extend_from_slice(&amount);
+    assert_eq!(got, alloy_primitives::keccak256(&bytes).0);
+}

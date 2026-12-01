@@ -272,6 +272,10 @@ pub fn data(input: &Input, index: &Index, taken_at: u64) -> Value {
                 v["phase"] = json!(o.phase.name());
                 if let Some(r) = saved.iter().find(|r| r.digest == o.digest) {
                     v["saving"] = saving_data(r);
+                    let paid = payouts_data(r, &m.payouts);
+                    if !paid.is_empty() {
+                        v["payouts"] = json!(paid);
+                    }
                 }
                 v
             })
@@ -391,13 +395,45 @@ fn state_cell(m: &Mainnet, post: &Value) -> Line {
             .and_then(|x| x.parse().ok())
             .unwrap_or(0);
         if saved > 0 {
-            line.push(t(format!(", saved {}", usdc(m, saved))));
-            if s["referrer"].is_string() {
-                let share: u128 = s["split"]["referrer"]
-                    .as_str()
+            let n = |v: &Value| -> u128 {
+                v.as_str()
                     .and_then(|x| x.parse().ok())
-                    .unwrap_or(0);
-                line.push(t(format!(" ({} of it to the referrer)", usdc(m, share))));
+                    .or_else(|| v.as_u64().map(u128::from))
+                    .unwrap_or(0)
+            };
+            let split = &s["split"];
+            line.push(t(format!(
+                ", saved {}: referrer {}, authors {} ({} each), buyer {}",
+                usdc(m, saved),
+                usdc(m, n(&split["referrer"])),
+                n(&split["authors"]),
+                usdc(m, n(&split["perAuthor"])),
+                usdc(m, n(&split["buyer"]))
+            )));
+            let published = m.status.as_ref().is_some_and(|s| s.publish_wallets);
+            if let Some(r) = s["referrer"].as_str() {
+                line.push(t(if published {
+                    format!(", referred by {r}")
+                } else {
+                    ", referred".to_owned()
+                }));
+            }
+            for p in o["payouts"].as_array().into_iter().flatten() {
+                let who = if published {
+                    format!(" {}", p["party"].as_str().unwrap_or(""))
+                } else {
+                    String::new()
+                };
+                line.push(t(format!(
+                    ", paid {}{who} {} ({})",
+                    p["role"].as_str().unwrap_or(""),
+                    usdc(m, n(&p["amount"])),
+                    p["check"].as_str().unwrap_or("")
+                )));
+                if let Some(tx) = p["transaction"].as_str() {
+                    line.push(t(" "));
+                    line.push(link(format!("{}/tx/{tx}", m.network.explorer), "transfer"));
+                }
             }
         }
     }
@@ -866,6 +902,20 @@ pub fn check_served(
     out
 }
 
+/// The listed payouts of one settled order, each with its check against the split.
+fn payouts_data(r: &super::savings::Record, payouts: &[super::savings::PayoutInput]) -> Vec<Value> {
+    let digest = super::hx(&r.digest);
+    payouts
+        .iter()
+        .filter(|p| p.order.eq_ignore_ascii_case(&digest))
+        .map(|p| {
+            json!({"role": p.role, "party": p.party, "amount": p.amount, "nonce": p.nonce,
+                   "transaction": p.transaction,
+                   "check": super::savings::check_payout(r, p).name()})
+        })
+        .collect()
+}
+
 /// One settled order's saving and its split, as `market.json` carries it.
 fn saving_data(r: &super::savings::Record) -> Value {
     let cap = r.cap;
@@ -950,5 +1000,74 @@ pub fn attach_attribution(data: &mut Value, checks: &[(String, super::savings::C
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod saving_cell_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn mainnet() -> Mainnet {
+        let input: Input =
+            serde_json::from_str(include_str!("../../input/arbitrum-sepolia.json")).unwrap();
+        input.mainnet.unwrap()
+    }
+    fn cell(m: &Mainnet, post: &Value) -> String {
+        crate::doc::block_markdown(&p(state_cell(m, post)))
+    }
+
+    /// The two live savings at block 64,488,146 (`/market/market.json`), as
+    /// the index decides them: no referral bound, no authors, all to the buyer.
+    #[test]
+    fn a_live_saving_shows_its_split() {
+        let m = mainnet();
+        for (paid, saved) in [("39990000", "10000"), ("39980000", "20000")] {
+            let post = json!({"state": "claimed", "orders": [{"saving": {
+                "cap": "40000000", "amount": paid, "saving": saved, "referrer": null,
+                "split": {"referrer": "0", "perAuthor": "0", "authors": 0, "buyer": saved}}}]});
+            let text = cell(&m, &post);
+            let s = usdc(&m, saved.parse().unwrap());
+            assert!(
+                text.contains(&format!(
+                    "saved {s}: referrer {}, authors 0 ({} each), buyer {s}",
+                    usdc(&m, 0),
+                    usdc(&m, 0)
+                )),
+                "{text}"
+            );
+            assert!(!text.contains("referred"), "{text}");
+        }
+    }
+
+    /// A referred order with a listed payout: the referrer, the payout, its
+    /// check and the transfer's link. A test fixture, not a live order.
+    #[test]
+    fn a_referred_order_shows_its_payout_and_check() {
+        let m = mainnet();
+        let tx = format!("0x{}", "ab".repeat(32));
+        let post = json!({"state": "claimed", "orders": [{
+            "saving": {"cap": "40000000", "amount": "30000000", "saving": "10000000",
+                       "referrer": "0x00000000000000000000000000000000000000f0",
+                       "split": {"referrer": "3000000", "perAuthor": "0", "authors": 0, "buyer": "7000000"}},
+            "payouts": [{"role": "referrer", "party": "0x00000000000000000000000000000000000000f0",
+                         "amount": "3000000", "nonce": "0x00", "transaction": tx,
+                         "check": "matches the split"}]}]});
+        let text = cell(&m, &post);
+        assert!(
+            text.contains("referred by 0x00000000000000000000000000000000000000f0"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "paid referrer 0x00000000000000000000000000000000000000f0 {} (matches the split)",
+                usdc(&m, 3_000_000)
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{}/tx/{tx}", m.network.explorer)),
+            "{text}"
+        );
     }
 }

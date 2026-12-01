@@ -403,3 +403,89 @@ pub fn check(
         })
         .collect()
 }
+
+/// A share the buyer's desk journaled `paid` (`contracts/agents`, `bounty.rs`
+/// `share_json`): the journal line without its `event`. The site shows it
+/// against the split it decided for the order, so the input can show no
+/// payment the split does not owe without the page saying so.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PayoutInput {
+    pub order: String,
+    /// `referrer` or `author`.
+    pub role: String,
+    pub party: String,
+    /// In the token's smallest unit, as a decimal string.
+    pub amount: String,
+    pub nonce: String,
+    /// The transfer's transaction hash; absent for a share the desk found
+    /// already paid.
+    #[serde(default)]
+    pub transaction: Option<String>,
+}
+
+/// `payout::nonce` of the desk, recomputed here:
+/// `keccak256("NucleusSavingsPayoutV1" ‖ order ‖ role ‖ party ‖ amount as 32 bytes)`.
+pub fn payout_nonce(order: &[u8], role: u8, party: &[u8], amount: u128) -> Word {
+    let mut bytes = b"NucleusSavingsPayoutV1".to_vec();
+    bytes.extend_from_slice(order);
+    bytes.push(role);
+    bytes.extend_from_slice(party);
+    bytes.extend_from_slice(&alloy_primitives::U256::from(amount).to_be_bytes::<32>());
+    alloy_primitives::keccak256(&bytes).0
+}
+
+/// What the page says of one listed payout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PayoutCheck {
+    /// The nonce recomputes and the share is the split's for this order.
+    Matches,
+    /// The nonce is not the desk's for these fields.
+    NonceDiffers,
+    /// The role, party or amount is not a share this order's split owes.
+    NotTheSplit,
+}
+
+impl PayoutCheck {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Matches => "matches the split",
+            Self::NonceDiffers => "nonce does not recompute",
+            Self::NotTheSplit => "not a share of this order's split",
+        }
+    }
+}
+
+/// Check `p` against the split decided for its order `r`.
+pub fn check_payout(r: &Record, p: &PayoutInput) -> PayoutCheck {
+    let parse = |text: &str, len: usize| super::unhex(text).ok().filter(|b| b.len() == len);
+    let (Some(order), Some(party), Some(_), Ok(amount)) = (
+        parse(&p.order, 32),
+        parse(&p.party, 20),
+        parse(&p.nonce, 32),
+        p.amount.parse::<u128>(),
+    ) else {
+        return PayoutCheck::NotTheSplit;
+    };
+    let role = match p.role.as_str() {
+        "referrer" => 0u8,
+        "author" => 1u8,
+        _ => return PayoutCheck::NotTheSplit,
+    };
+    if payout_nonce(&order, role, &party, amount) != word(&p.nonce) {
+        return PayoutCheck::NonceDiffers;
+    }
+    let owed = match role {
+        0 => {
+            r.referrer
+                .as_deref()
+                .is_some_and(|x| x.eq_ignore_ascii_case(&super::hx(&party)))
+                && amount == r.split.referrer
+        }
+        _ => r.authors.iter().any(|a| a[12..] == party[..]) && amount == r.split.per_author,
+    };
+    if order[..] != r.digest[..] || !owed || amount == 0 {
+        return PayoutCheck::NotTheSplit;
+    }
+    PayoutCheck::Matches
+}

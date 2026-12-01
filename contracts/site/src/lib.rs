@@ -172,6 +172,11 @@ pub struct Mainnet {
     /// (proofs/commerce/Savings.lean). Absent: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referrals: Vec<market::savings::ReferralInput>,
+    /// Shares the buyer's desk journaled `paid` (`{order, role, party, amount,
+    /// nonce, transaction}`), each shown with whether it is the share the
+    /// order's split owes (proofs/commerce/Payout.lean). Absent: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payouts: Vec<market::savings::PayoutInput>,
     /// The hosted inbox for outside buyers (`inbox_pages`). Absent: not
     /// running, and its pages send nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
