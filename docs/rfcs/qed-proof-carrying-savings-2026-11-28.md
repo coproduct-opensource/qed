@@ -239,6 +239,26 @@ input cannot add a referral the order did not bind.
   authors will disagree with the page until it does.
 - **Live checks.** Neither the improvement bounty on S0001 nor a referred
   lower offer on a live row has run.
+- **What the page showed, 2026-12-01.** At block 64,488,146 two settled ladder
+  orders carried a saving: 39.99 and 39.98 USDC under a 40 USDC cap, no referral
+  bound, all to the buyer. `/market` printed only ", saved 0.01 USDC". A check
+  of the live page for the word "saving" found none and was first read as "the
+  page shows no savings"; it says "saved". The page now prints the whole split,
+  "referred by", and each payout the site input lists (`mainnet.payouts`, the
+  desk's `paid` journal lines), checked against the split: the nonce must be the
+  desk's `payout::nonce` and the share the one the order owes. No payout is
+  published yet: payouts live only in the desk's host journal and on chain, and
+  reach the page only when the input lists them.
+- **`post-tasks --plan` (2026-12-01).** `post-tasks` posted with no step that
+  changes nothing; `--plan` reads the task files, board, key file
+  (`Keys::read`), wallet, gas and journals, prints every effect and the first
+  check that would stop each row by the run's own predicates, and starts,
+  creates and sends nothing.
+- **An upgrade dropped the library (found 2026-12-01).** Nucleus `qed-host
+  upgrade-ladder` wrote the unit with no `NUCLEUS_SAVINGS_*` and a manifest
+  without the library's files, so a desk installed with `--savings-library`
+  stopped paying authors after any upgrade. Fixed on a Nucleus branch
+  (`LadderUpgrade.no_silent_savings_drop`), not yet deployed.
 - **The v2 vault**, which splits at settlement, is not built.
 
 ## Published attribution, checked by the site (owner decision 2026-11-28)
